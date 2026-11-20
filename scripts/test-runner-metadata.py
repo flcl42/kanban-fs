@@ -519,6 +519,16 @@ assert runner.claude_model_arguments(claude_model) == [
     "--effort",
     "high",
 ]
+ultra_claude_model = runner.parse_model_spec("claude/sonnet/ultra")
+assert ultra_claude_model is not None
+assert ultra_claude_model.effort == "ultra"
+assert runner.resolve_claude_effort("ultra") == "max"
+assert runner.claude_model_arguments(ultra_claude_model) == [
+    "--model",
+    "sonnet",
+    "--effort",
+    "max",
+]
 kimi_model = runner.parse_model_spec("kimi/k2")
 assert kimi_model is not None
 assert runner.kimi_model_arguments(kimi_model) == ["--model", "k2"]

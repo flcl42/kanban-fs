@@ -17,17 +17,36 @@ export type ModelValueCompletionContext = {
 
 const MODEL_EFFORT_AGENTS = new Set(["codex", "claude", "deepseek", "opencode", "oc", "devin"]);
 const MODEL_EFFORT_LEVELS = ["ultra", "max", "xhigh", "high", "medium", "low"];
+const CLAUDE_MODEL_EFFORT_LEVELS = ["max", "xhigh", "high", "medium", "low"];
 const DEEPSEEK_MODEL_EFFORT_LEVELS = ["max", "high"];
 const OPENCODE_MODEL_VARIANTS = ["max", "xhigh", "high", "medium", "low", "minimal"];
 const DEVIN_MODEL_EFFORT_LEVELS = ["max", "high", "medium"];
 
 export const DEFAULT_MODEL_VALUE_COMPLETION_VALUES = [
+  "codex/gpt-6.2-sol/ultra",
+  "codex/gpt-6.2-sol/max",
+  "codex/gpt-6.2-sol/xhigh",
+  "codex/gpt-6.2-sol/high",
+  "codex/gpt-6.2-sol/medium",
+  "codex/gpt-6.2-sol/low",
+  "codex/gpt-6.2-astra/ultra",
+  "codex/gpt-6.2-astra/max",
+  "codex/gpt-6.2-astra/xhigh",
+  "codex/gpt-6.2-astra/high",
+  "codex/gpt-6.2-astra/medium",
+  "codex/gpt-6.2-astra/low",
   "codex/gpt-6.1-sol/ultra",
   "codex/gpt-6.1-sol/max",
   "codex/gpt-6.1-sol/xhigh",
   "codex/gpt-6.1-sol/high",
   "codex/gpt-6.1-sol/medium",
   "codex/gpt-6.1-sol/low",
+  "codex/gpt-6.1-terra/ultra",
+  "codex/gpt-6.1-terra/max",
+  "codex/gpt-6.1-terra/xhigh",
+  "codex/gpt-6.1-terra/high",
+  "codex/gpt-6.1-terra/medium",
+  "codex/gpt-6.1-terra/low",
   "codex/gpt-6-astra/ultra",
   "codex/gpt-6-astra/max",
   "codex/gpt-6-astra/xhigh",
@@ -62,38 +81,31 @@ export const DEFAULT_MODEL_VALUE_COMPLETION_VALUES = [
   "codex/gpt-5.6-terra/high",
   "codex/gpt-5.6-terra/medium",
   "codex/gpt-5.6-terra/low",
-  "codex/gpt-5.6-luna/ultra",
   "codex/gpt-5.6-luna/max",
   "codex/gpt-5.6-luna/xhigh",
   "codex/gpt-5.6-luna/high",
   "codex/gpt-5.6-luna/medium",
   "codex/gpt-5.6-luna/low",
-  "codex/sol/ultra",
-  "claude/sonnet/ultra",
   "claude/sonnet/max",
   "claude/sonnet/xhigh",
   "claude/sonnet/high",
   "claude/sonnet/medium",
   "claude/sonnet/low",
-  "claude/opus/ultra",
   "claude/opus/max",
   "claude/opus/xhigh",
   "claude/opus/high",
   "claude/opus/medium",
   "claude/opus/low",
-  "claude/fable/ultra",
   "claude/fable/max",
   "claude/fable/xhigh",
   "claude/fable/high",
   "claude/fable/medium",
   "claude/fable/low",
-  "claude/haiku/ultra",
   "claude/haiku/max",
   "claude/haiku/xhigh",
   "claude/haiku/high",
   "claude/haiku/medium",
   "claude/haiku/low",
-  "claude/claude-mythos-5-1/ultra",
   "claude/claude-mythos-5-1/max",
   "claude/claude-mythos-5-1/xhigh",
   "claude/claude-mythos-5-1/high",
@@ -345,6 +357,8 @@ function getDynamicEffortCompletions(prefix: string): ModelValueCompletion[] {
 
   const effortLevels = agent === "deepseek"
     ? DEEPSEEK_MODEL_EFFORT_LEVELS
+    : agent === "claude"
+      ? CLAUDE_MODEL_EFFORT_LEVELS
     : agent === "opencode" || agent === "oc"
       ? OPENCODE_MODEL_VARIANTS
     : agent === "devin"

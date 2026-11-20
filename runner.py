@@ -28,6 +28,7 @@ ENCODING = "utf-8"
 REPOSITORY_SWEEP_INTERVAL_SECONDS = 5 * 60
 GIT_COMMAND_TIMEOUT_SECONDS = 12 * 60
 MODEL_EFFORT_LEVELS = {"minimal", "low", "medium", "high", "xhigh", "max", "ultra"}
+CLAUDE_MODEL_EFFORT_LEVELS = ("max", "xhigh", "high", "medium", "low")
 MANUAL_AGENT_VALUE: Literal["manual"] = "manual"
 
 
@@ -1792,6 +1793,11 @@ class ClaudeRunner(AgentRunner):
             self.settings.claude_executable, AgentKind.CLAUDE
         )
         model_spec = self.model_spec_for(card, AgentKind.CLAUDE)
+        if model_spec and model_spec.effort == "ultra":
+            self.log.warn(
+                "Claude does not support `ultra` effort; using `max` for "
+                f"`Model: {model_spec.raw}`."
+            )
         args = [
             executable,
             "--print",
@@ -3699,8 +3705,16 @@ def claude_model_arguments(model_spec: ModelSpec | None) -> list[str]:
         return []
     args = ["--model", model_spec.model]
     if model_spec.effort:
-        args.extend(["--effort", model_spec.effort])
+        args.extend(["--effort", resolve_claude_effort(model_spec.effort)])
     return args
+
+
+def resolve_claude_effort(effort: str) -> str:
+    # The Claude CLI rejects `ultra` (warns and falls back to its default),
+    # so map it to the highest supported level instead of passing it through.
+    if effort.strip().lower() == "ultra":
+        return "max"
+    return effort
 
 
 def kimi_model_arguments(model_spec: ModelSpec | None) -> list[str]:

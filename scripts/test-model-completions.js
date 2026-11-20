@@ -10,12 +10,30 @@ const {
 assert.deepEqual(
   DEFAULT_MODEL_VALUE_COMPLETION_VALUES,
   [
+    "codex/gpt-6.2-sol/ultra",
+    "codex/gpt-6.2-sol/max",
+    "codex/gpt-6.2-sol/xhigh",
+    "codex/gpt-6.2-sol/high",
+    "codex/gpt-6.2-sol/medium",
+    "codex/gpt-6.2-sol/low",
+    "codex/gpt-6.2-astra/ultra",
+    "codex/gpt-6.2-astra/max",
+    "codex/gpt-6.2-astra/xhigh",
+    "codex/gpt-6.2-astra/high",
+    "codex/gpt-6.2-astra/medium",
+    "codex/gpt-6.2-astra/low",
     "codex/gpt-6.1-sol/ultra",
     "codex/gpt-6.1-sol/max",
     "codex/gpt-6.1-sol/xhigh",
     "codex/gpt-6.1-sol/high",
     "codex/gpt-6.1-sol/medium",
     "codex/gpt-6.1-sol/low",
+    "codex/gpt-6.1-terra/ultra",
+    "codex/gpt-6.1-terra/max",
+    "codex/gpt-6.1-terra/xhigh",
+    "codex/gpt-6.1-terra/high",
+    "codex/gpt-6.1-terra/medium",
+    "codex/gpt-6.1-terra/low",
     "codex/gpt-6-astra/ultra",
     "codex/gpt-6-astra/max",
     "codex/gpt-6-astra/xhigh",
@@ -50,38 +68,31 @@ assert.deepEqual(
     "codex/gpt-5.6-terra/high",
     "codex/gpt-5.6-terra/medium",
     "codex/gpt-5.6-terra/low",
-    "codex/gpt-5.6-luna/ultra",
     "codex/gpt-5.6-luna/max",
     "codex/gpt-5.6-luna/xhigh",
     "codex/gpt-5.6-luna/high",
     "codex/gpt-5.6-luna/medium",
     "codex/gpt-5.6-luna/low",
-    "codex/sol/ultra",
-    "claude/sonnet/ultra",
     "claude/sonnet/max",
     "claude/sonnet/xhigh",
     "claude/sonnet/high",
     "claude/sonnet/medium",
     "claude/sonnet/low",
-    "claude/opus/ultra",
     "claude/opus/max",
     "claude/opus/xhigh",
     "claude/opus/high",
     "claude/opus/medium",
     "claude/opus/low",
-    "claude/fable/ultra",
     "claude/fable/max",
     "claude/fable/xhigh",
     "claude/fable/high",
     "claude/fable/medium",
     "claude/fable/low",
-    "claude/haiku/ultra",
     "claude/haiku/max",
     "claude/haiku/xhigh",
     "claude/haiku/high",
     "claude/haiku/medium",
     "claude/haiku/low",
-    "claude/claude-mythos-5-1/ultra",
     "claude/claude-mythos-5-1/max",
     "claude/claude-mythos-5-1/xhigh",
     "claude/claude-mythos-5-1/high",
@@ -253,6 +264,12 @@ assert.ok(
   "Claude custom model values should offer filtered effort completions"
 );
 
+assert.equal(
+  getMatchingModelValueCompletions("claude/custom-model/u").length,
+  0,
+  "Claude completions should not suggest unsupported ultra effort values"
+);
+
 assert.ok(
   getMatchingModelValueCompletions("kimi/k").some(
     (completion) => completion.insertText === "kimi/k2"
@@ -349,6 +366,27 @@ assert.ok(
 );
 
 assert.ok(
+  getMatchingModelValueCompletions("codex/gpt-6.2-sol/").some(
+    (completion) => completion.insertText === "codex/gpt-6.2-sol/ultra"
+  ),
+  "Codex GPT-6.2 Sol model values should be built in"
+);
+
+assert.ok(
+  getMatchingModelValueCompletions("codex/gpt-6.2-astra/x").some(
+    (completion) => completion.insertText === "codex/gpt-6.2-astra/xhigh"
+  ),
+  "Codex GPT-6.2 Astra model values should be built in"
+);
+
+assert.ok(
+  getMatchingModelValueCompletions("codex/gpt-6.1-terra/").some(
+    (completion) => completion.insertText === "codex/gpt-6.1-terra/max"
+  ),
+  "Codex GPT-6.1 Terra model values should be built in"
+);
+
+assert.ok(
   getMatchingModelValueCompletions("codex/gpt-6.1-sol/").some(
     (completion) => completion.insertText === "codex/gpt-6.1-sol/ultra"
   ),
@@ -380,7 +418,7 @@ assert.ok(
   getMatchingModelValueCompletions("claude/opus/m").some(
     (completion) => completion.insertText === "claude/opus/medium"
   ),
-  "Claude Opus model values should offer every effort completion"
+  "Claude Opus model values should offer supported effort completions"
 );
 
 assert.ok(
