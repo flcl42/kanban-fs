@@ -141,7 +141,7 @@ assert.match(
 );
 assert.match(
   runnerSource,
-  /class DeepSeekRunner[\s\S]*"--resume"[\s\S]*"-p"[\s\S]*parse_deepcode_line/,
+  /class DeepSeekRunner[\s\S]*"--resume"[\s\S]*"-p"[\s\S]*DeepCodeTurn/,
   "DeepSeek runs should use Deep Code prompt mode and session resume"
 );
 assert.match(
@@ -181,7 +181,7 @@ assert.match(
 );
 assert.match(
   runnerSource,
-  /parsed_status != AgentOutcome\.UNKNOWN/,
+  /PromptFactory\.parse_status\(final_message\) != AgentOutcome\.UNKNOWN/,
   "DeepSeek PTY completion should not treat an empty or unknown status as complete"
 );
 assert.match(

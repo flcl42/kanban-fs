@@ -2,7 +2,7 @@
 
 `runner.py` watches an ai-kanban board under `tasks/`, starts up to 5 AI agents for cards in `tasks/backlog/`, and moves cards across `doing`, `blocked`, `done`, and `confirmed`.
 
-The runner bootstraps a missing board root on startup. If needed, it creates `.gitignore`, `tasks/`, `projects/`, `cache/`, `trash/`, `logs/`, `projects.md`, `context.md`, `tasks/.kanban`, and `tasks/template.md`, plus the initial task folders in this order: `new`, `backlog`, `doing`, `done`, `confirmed`. The `blocked` folder is created on demand when a task blocks. When `.gitignore`, `context.md`, or `tasks/template.md` already exist in the launch board, their current contents are used as the seed for the new root.
+The runner bootstraps a missing board root on startup. It creates missing board files and folders, including a board guide in `README.md`, `context.md`, `projects.md`, and the card template. New boards start with the `new`, `backlog`, `doing`, `blocked`, `done`, and `confirmed` columns. When `.gitignore`, `context.md`, or `tasks/template.md` already exist in the launch board, their current contents are used as the seed for the new root.
 
 Agents are expected to read both `README.md` and `context.md` before they begin work on a task.
 
@@ -134,9 +134,9 @@ Options:
 - `--kimi-executable <cmd>`: Kimi CLI executable name or path. Default `kimi`.
 - `--deepseek-executable <cmd>`: Deep Code executable name or path. Default `deepcode`.
 - `--codex-mode Dangerous|FullAuto`: permission mode used for Codex and mapped to the closest Claude and opencode permission modes. Kimi and Deep Code prompt mode do not accept `--yolo` or `--auto`, so this option is not passed to them.
-- `--once`: run one reconciliation pass and exit.
+- `--once` runs one reconciliation pass and waits for the agents it starts.
 
-While running continuously, the runner exposes a localhost status endpoint on a deterministic port sequence derived from the board root. The VS Code Kanban view probes that endpoint and validates the normalized root path.
+While running continuously, the runner exposes a localhost status endpoint on a deterministic port sequence derived from the board root. The VS Code Kanban view probes that endpoint and validates the normalized root path. Only one runner can own a board at a time. The runner starts backlog cards in the order saved by the board editor. Press Ctrl+C once to stop dispatching and wait for active agents, or twice to stop them and return their cards to backlog.
 
 ## Logging
 

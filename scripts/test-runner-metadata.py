@@ -1,6 +1,7 @@
 import importlib.util
 import json
 import os
+import signal
 import socket
 import sys
 import tempfile
@@ -39,6 +40,18 @@ for path in [
 windows_path_note = r"> Repository provisioning failed for `D:\tmp\projects\kanban\clone`: bad"
 updated = runner.set_section_body(source, "Comments", windows_path_note)
 assert windows_path_note in updated
+
+legacy_card = (
+    "Agent: previous-session\n# Example\n\nAn introductory note.\n\n"
+    "Project: example\nRepo: old-repo\n\n## Description\n\n"
+    "```text\nRepo: sample-only\n## Comments\n```\n"
+)
+updated = runner.set_metadata_value(runner.ensure_task_template(legacy_card), "Repo", "new-repo")
+assert runner.TaskCard.read_metadata_value(updated, "Agent") == "previous-session"
+assert runner.TaskCard.read_metadata_value(updated, "Project") == "example"
+assert runner.TaskCard.read_metadata_value(updated, "Repo") == "new-repo"
+assert "Repo: sample-only\n## Comments" in runner.get_section_body(updated, "Description")
+assert not runner.get_section_body(updated, "Comments")
 
 
 ensured = runner.ensure_task_template("# Example\n\n## Description\n\n")
@@ -213,12 +226,16 @@ with tempfile.TemporaryDirectory() as temp_dir:
         status_server = runner.RunnerStatusServer(
             str(temp_root), str(temp_root / "tasks"), log, lambda: 0
         )
-        assert not status_server.start()
-        assert status_server.socket is None
+        for listen in (True, False):
+            assert not status_server.check_or_start(listen=listen)
+            assert status_server.socket is None
     finally:
         runner.candidate_status_ports = original_candidate_status_ports
         stop_status_server.set()
         listener.close()
+        status_thread.join(timeout=1)
+
+
 class QuietLog:
     def __init__(self):
         self.info_messages = []
@@ -269,8 +286,6 @@ with tempfile.TemporaryDirectory() as temp_dir:
         f"# Lightclient research\n\nProject: blank\nRepo: {repo_path}\n\n## Comments\n\n### Report\n",
         encoding="utf-8",
     )
-    done_card = runner.TaskCard.load(str(done_path), runner.TaskStep.DONE, orchestrator.paths)
-    orchestrator.trash_completed_blank_workspace(done_card)
     orchestrator.sweep_repositories(force=True)
     assert repo_path.is_dir(), "done blank workspaces must remain available for review"
     assert str(repo_path) in done_path.read_text(encoding="utf-8")
@@ -286,11 +301,38 @@ with tempfile.TemporaryDirectory() as temp_dir:
     assert repo_path.is_dir(), "an unconfirmed task reference must keep a shared workspace"
 
     shared_done_path.unlink()
-    orchestrator.trash_completed_blank_workspaces()
+    orchestrator.sweep_repositories(force=True)
     trashed_path = temp_root / "trash" / "blank" / repo_path.name
     assert not repo_path.exists()
     assert (trashed_path / "research.md").read_text(encoding="utf-8") == "Keep this work.\n"
     assert str(trashed_path) in confirmed_path.read_text(encoding="utf-8")
+
+with tempfile.TemporaryDirectory() as temp_dir:
+    temp_root = Path(temp_dir)
+    (temp_root / ".kanban").touch()
+    parsed = runner.OrchestratorSettings.parse(["--root", str(temp_root), "--once"], str(temp_root))
+    orchestrator = runner.TaskOrchestrator(parsed)
+    orchestrator.ensure_board_scaffold()
+    cached_repo = temp_root / "cache" / "old-alias" / "existing"
+    (cached_repo / ".git").mkdir(parents=True)
+    task_path = temp_root / "backlog" / "resume.md"
+    shared_path = temp_root / "unfiled.md"
+    for path_with_reference in (task_path, shared_path):
+        path_with_reference.write_text(
+            f"# Keep this workspace\n\nProject: new-alias\nRepo: {cached_repo}\n",
+            encoding="utf-8",
+        )
+    card = runner.TaskCard.load(str(task_path), runner.TaskStep.BACKLOG, orchestrator.paths)
+    assignment = runner.ProjectAssignment.repository("new-alias", "https://example.invalid/repo.git")
+    with patch.object(runner.GitCli, "refresh"):
+        assert orchestrator.ensure_working_repository(card, assignment) == str(cached_repo)
+        assert cached_repo.is_dir()
+        shared_path.unlink()
+        restored = temp_root / "projects" / "new-alias" / "resume"
+        assert orchestrator.ensure_working_repository(card, assignment) == str(restored)
+    assert (restored / ".git").is_dir()
+    assert not cached_repo.exists()
+    assert runner.TaskCard.load(str(task_path), runner.TaskStep.BACKLOG, orchestrator.paths).repo_path == str(restored)
 
 with tempfile.TemporaryDirectory() as temp_dir:
     temp_root = Path(temp_dir)
@@ -444,14 +486,6 @@ assert runner.parse_kimi_json_line(
 assert kimi_state["session_id"] == "session_1d11f261-5711-42ff-8a3a-fb7146ec5988"
 runner.parse_kimi_json_line('{"role":"assistant","content":"ORCHESTRATOR_STATUS: DONE"}', kimi_state)
 assert kimi_state["final_agent_message"] == "ORCHESTRATOR_STATUS: DONE"
-deepcode_state = {}
-runner.parse_deepcode_line(
-    "deepcode --resume 11111111-1111-4111-8111-111111111111",
-    deepcode_state,
-)
-assert deepcode_state["session_id"] == "11111111-1111-4111-8111-111111111111"
-runner.parse_deepcode_line("ORCHESTRATOR_STATUS: DONE", deepcode_state)
-assert deepcode_state["final_agent_message"] == "ORCHESTRATOR_STATUS: DONE"
 opencode_state = {}
 runner.parse_opencode_json_line(
     '{"type":"session.updated","sessionID":"ses_fd76fc5e6ffeQJ9GZMIaR6Hq5e"}',
@@ -641,14 +675,20 @@ with tempfile.TemporaryDirectory() as temp_dir:
     card_path.write_text("# OpenCode task\nModel: opencode/opencode-go/glm-5.3\n", encoding="utf-8")
     card = runner.TaskCard.load(str(card_path), runner.TaskStep.DOING, agent_runner.paths)
     opencode_runner = runner.OpencodeRunner(settings, agent_runner.paths, agent_runner.log)
-    failed = runner.AgentRunResult(
-        1,
-        "ses_abc123",
+    error_event = json.dumps({"type": "error", "error": {"data": {"message": "Model not found: example"}}})
+    output_script = f"print({error_event!r})\nprint('progress\\n' * {runner.OUTPUT_TAIL_LINES!r})\nraise SystemExit(1)"
+    failed = agent_runner._run_process(
+        [sys.executable, "-c", output_script],
+        str(repo_path),
         "",
-        [json.dumps({"type": "error", "error": {"data": {"message": "Model not found: example"}}})],
-        [],
+        runner.parse_opencode_json_line,
+        "OpenCode",
+        None,
+        write_prompt_to_stdin=False,
     )
-    assert runner.opencode_failure_message(failed) == "Model not found: example"
+    assert failed.exit_code == 1
+    assert failed.failure_detail == "Model not found: example"
+    assert error_event not in failed.stdout_lines
     with (
         patch.object(runner.ToolPaths, "resolve_executable", return_value="opencode"),
         patch.object(runner.OpencodeSessions, "session_ids_for_workdir", return_value=set()),
@@ -1078,31 +1118,25 @@ with tempfile.TemporaryDirectory() as temp_dir:
             ),
             encoding="utf-8",
         )
-        assert (
-            runner.DeepCodeSessions.final_assistant_record_message(
-                str(workdir), session_id
-            )
-            == "ORCHESTRATOR_STATUS: BLOCKED"
-        )
-        assert (
-            runner.DeepCodeSessions.final_assistant_message(str(workdir), session_id)
-            == "ORCHESTRATOR_STATUS: BLOCKED"
-        )
+        turn = runner.DeepCodeTurn(str(workdir), session_id, resumed=False)
+        turn.poll()
+        assert turn.record_reply == "ORCHESTRATOR_STATUS: BLOCKED"
+        assert turn.index_reply == "ORCHESTRATOR_STATUS: DONE"
+        assert turn.status == "pending"
         session_file.write_text(
             json.dumps({"role": "user", "content": "ORCHESTRATOR_STATUS: DONE"}),
             encoding="utf-8",
         )
-        assert (
-            runner.DeepCodeSessions.final_assistant_record_message(
-                str(workdir), session_id
-            )
-            == ""
-        )
-        assert (
-            runner.DeepCodeSessions.final_assistant_message(str(workdir), session_id)
-            == "ORCHESTRATOR_STATUS: DONE"
-        )
-        assert runner.DeepCodeSessions.session_status(str(workdir), session_id) == "pending"
+        fallback_turn = runner.DeepCodeTurn(str(workdir), session_id, resumed=False)
+        fallback_turn.poll()
+        assert fallback_turn.record_reply == ""
+        assert fallback_turn.index_reply == "ORCHESTRATOR_STATUS: DONE"
+
+        resumed_turn = runner.DeepCodeTurn(str(workdir), session_id, resumed=True)
+        resumed_turn.poll()
+        assert resumed_turn.record_reply == ""
+        assert resumed_turn.index_reply == ""
+        assert resumed_turn.status == ""
         session_file.write_text(
             json.dumps(
                 {
@@ -1129,10 +1163,24 @@ with tempfile.TemporaryDirectory() as temp_dir:
             ),
             encoding="utf-8",
         )
-        assert runner.DeepCodeSessions.pending_user_questions(str(workdir), session_id) == [
+        turn = runner.DeepCodeTurn(str(workdir), session_id, resumed=False)
+        turn.poll()
+        assert turn.questions == [
             "What is the actual task?",
             "Where is the board?",
         ]
+        with session_file.open("a", encoding="utf-8") as transcript:
+            transcript.write("\n")
+        new_turn = runner.DeepCodeTurn(str(workdir), session_id, resumed=True)
+        record = json.dumps({"role": "assistant", "content": "ORCHESTRATOR_STATUS: BLOCKED"})
+        with session_file.open("a", encoding="utf-8") as transcript:
+            transcript.write(record[:-1])
+        new_turn.poll()
+        assert new_turn.record_reply == ""
+        with session_file.open("a", encoding="utf-8") as transcript:
+            transcript.write(record[-1:] + "\n")
+        new_turn.poll()
+        assert new_turn.record_reply == "ORCHESTRATOR_STATUS: BLOCKED"
     finally:
         if old_home is None:
             os.environ.pop("HOME", None)
@@ -1263,6 +1311,8 @@ with tempfile.TemporaryDirectory() as temp_dir:
         "blank = https://github.com/flcl42/blank.git\n"
     )
     assert (temp_root / "context.md").exists()
+    assert (temp_root / "tasks" / "blocked").is_dir()
+    assert "tasks/template.md" in (temp_root / "README.md").read_text(encoding="utf-8")
     assert (temp_root / "knowledge" / "README.md").exists()
 
 
@@ -1418,7 +1468,7 @@ Do not start this after shutdown.
 
     def interrupted_refresh(_repo_path, _log, stop_event=None):
         assert stop_event is orchestrator.stop_event
-        orchestrator.stop_event.set()
+        orchestrator._handle_signal(signal.SIGINT, None)
         raise runner.ShutdownRequested("test shutdown")
 
     try:
@@ -1460,7 +1510,7 @@ Do not move this after shutdown.
     repo_path.mkdir(parents=True)
 
     def provision_then_shutdown(_card, _assignment):
-        orchestrator.stop_event.set()
+        orchestrator._handle_signal(signal.SIGINT, None)
         return str(repo_path)
 
     orchestrator.ensure_working_repository = provision_then_shutdown

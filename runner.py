@@ -5,6 +5,7 @@ import argparse
 import base64
 import datetime as dt
 import enum
+import errno
 import hashlib
 import json
 import ntpath
@@ -13,11 +14,15 @@ import re
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
-from dataclasses import dataclass
+from collections import deque
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Iterable, Literal, Sequence
 from urllib.parse import quote
@@ -25,15 +30,46 @@ from urllib.parse import quote
 
 IS_WINDOWS = os.name == "nt"
 ENCODING = "utf-8"
+# surrogateescape maps only undecodable bytes 0x80..0xff to U+DC80..U+DCFF.
+CARD_BYTE_FALLBACK = dict(enumerate(bytes(range(128, 256)).decode("cp1252", errors="replace"), 0xDC80))
 REPOSITORY_SWEEP_INTERVAL_SECONDS = 5 * 60
 GIT_COMMAND_TIMEOUT_SECONDS = 12 * 60
+OUTPUT_TAIL_LINES = 10
+OUTPUT_LINE_CHARS = 4096
 MODEL_EFFORT_LEVELS = {"minimal", "low", "medium", "high", "xhigh", "max", "ultra"}
-CLAUDE_MODEL_EFFORT_LEVELS = ("max", "xhigh", "high", "medium", "low")
 MANUAL_AGENT_VALUE: Literal["manual"] = "manual"
 
 
 class ShutdownRequested(RuntimeError):
     pass
+
+
+class RunnerShutdown:
+    def __init__(self) -> None:
+        self.requests = 0
+
+    def is_set(self) -> bool:
+        return self.requests > 0
+
+    def check_force(self) -> None:
+        if self.requests >= 2:
+            raise ShutdownRequested("interrupted by a second shutdown request")
+
+
+@contextmanager
+def owned_agent_process(shutdown: RunnerShutdown, args: list[str], **options):
+    shutdown.check_force()
+    # Suspend Windows launches until their job owns the process and its future descendants.
+    flags = subprocess.CREATE_NEW_PROCESS_GROUP | 0x4 if IS_WINDOWS else 0
+    with subprocess.Popen(args, start_new_session=not IS_WINDOWS, creationflags=flags, **options) as process:
+        tree = windows_agent_job(process) if IS_WINDOWS else nullcontext(lambda: terminate_process_tree(process.pid))
+        with tree as kill_tree:
+            try:
+                shutdown.check_force()
+                yield process, kill_tree
+            except BaseException:
+                kill_tree()
+                raise
 
 
 class TaskStep(enum.Enum):
@@ -104,7 +140,6 @@ class ProjectAssignment:
 @dataclass(frozen=True)
 class TaskRepositoryReference:
     task_path: str
-    project_alias: str | None
     repo_path: str
     is_confirmed: bool
     managed_card: "TaskCard | None"
@@ -117,6 +152,7 @@ class AgentRunResult:
     final_agent_message: str
     stdout_lines: list[str]
     stderr_lines: list[str]
+    failure_detail: str = ""
 
 
 @dataclass(frozen=True)
@@ -153,7 +189,7 @@ class OrchestratorSettings:
         parser.add_argument("--root", default=default_root)
         parser.add_argument("--max-agents", type=int, default=5)
         parser.add_argument("--poll-seconds", type=int, default=10)
-        parser.add_argument("--once", action="store_true")
+        parser.add_argument("--once", action="store_true", help="Run one reconciliation pass and wait for its agents.")
         parser.add_argument(
             "--codex-mode",
             default="Dangerous",
@@ -409,6 +445,7 @@ class BoardPaths:
             KanbanFolder("new", os.path.join(self.tasks_root, "new")),
             KanbanFolder("backlog", os.path.join(self.tasks_root, "backlog")),
             KanbanFolder("doing", os.path.join(self.tasks_root, "doing")),
+            KanbanFolder("blocked", os.path.join(self.tasks_root, "blocked")),
             KanbanFolder("done", os.path.join(self.tasks_root, "done")),
             KanbanFolder("confirmed", os.path.join(self.tasks_root, "confirmed")),
         ]
@@ -476,7 +513,7 @@ class TaskOrchestrator:
             self.paths.root, self.paths.tasks_root, self.log, self._active_count
         )
         self.reconcile_lock = threading.Lock()
-        self.stop_event = threading.Event()
+        self.stop_event = RunnerShutdown()
         self.signal_event = threading.Event()
         self.last_repository_sweep = 0.0
         self.requeued_done_comment_fingerprints: dict[str, str] = {}
@@ -484,6 +521,24 @@ class TaskOrchestrator:
         self.agent_threads: list[threading.Thread] = []
 
     def run(self) -> None:
+        # Keep the file in place. Unlinking it could let another runner lock a different inode.
+        with open(os.path.join(self.paths.logs_root, "runner.lock"), "a+b") as lock:
+            try:
+                if IS_WINDOWS:
+                    import msvcrt
+                    lock.seek(0)
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                    raise
+                self.log.warn(f"Another runner owns {self.paths.root}; exiting.")
+                return
+            self._run_board()
+
+    def _run_board(self) -> None:
         previous_sigint = signal.getsignal(signal.SIGINT)
         signal.signal(signal.SIGINT, self._handle_signal)
         if hasattr(signal, "SIGTERM"):
@@ -493,6 +548,8 @@ class TaskOrchestrator:
             previous_sigterm = None
 
         try:
+            if not self.status_server.check_or_start(listen=not self.settings.run_once):
+                return
             self.ensure_board_scaffold()
             self.notifications.initialize()
             self.log.info(f"Board root: {self.paths.root}")
@@ -508,9 +565,9 @@ class TaskOrchestrator:
             self.log.info(f"Devin executable: {self.settings.devin_executable}")
             if self.settings.default_models:
                 self.log.info(
-            "Default models: "
-            + ", ".join(
-                f"{kind.value}={model.raw}"
+                    "Default models: "
+                    + ", ".join(
+                        f"{kind.value}={model.raw}"
                         for kind, model in sorted(
                             self.settings.default_models.items(),
                             key=lambda item: item[0].value,
@@ -518,31 +575,35 @@ class TaskOrchestrator:
                     )
                 )
             self.log.info(f"Max agents: {self.settings.max_agents}")
+            for existing_task in self.enumerate_step_tasks(TaskStep.DOING):
+                self.log.warn(
+                    f"Already in doing at startup: {existing_task}. "
+                    "If its agent has stopped, return the card to backlog to resume."
+                )
 
             if self.settings.run_once:
                 self.reconcile()
-                self._join_agent_threads()
                 return
 
-            if not self.status_server.start():
-                return
             self.signal_scan()
             self.log.info("Watching for task and project map changes. Press Ctrl+C to stop.")
             self.scan_loop()
         finally:
+            self._join_agent_threads()
             self.status_server.stop()
             signal.signal(signal.SIGINT, previous_sigint)
             if previous_sigterm is not None and hasattr(signal, "SIGTERM"):
                 signal.signal(signal.SIGTERM, previous_sigterm)
 
     def _handle_signal(self, signum: int, _frame: object) -> None:
-        self.log.info(f"Shutdown requested by signal {signum}.")
-        self.stop_event.set()
-        self.signal_scan()
+        self.stop_event.requests += 1
 
     def scan_loop(self) -> None:
+        next_scan = time.monotonic() + self.settings.poll_interval_seconds
         while not self.stop_event.is_set():
-            self.signal_event.wait(self.settings.poll_interval_seconds)
+            remaining = next_scan - time.monotonic()
+            if remaining > 0 and not self.signal_event.wait(min(remaining, 0.2)):
+                continue
             self.signal_event.clear()
             if self.stop_event.is_set():
                 break
@@ -550,6 +611,7 @@ class TaskOrchestrator:
                 self.reconcile()
             except Exception as exc:
                 self.log.error(f"Unexpected scan loop failure: {exc}")
+            next_scan = time.monotonic() + self.settings.poll_interval_seconds
 
     def signal_scan(self) -> None:
         self.signal_event.set()
@@ -571,47 +633,42 @@ class TaskOrchestrator:
                     break
                 if self.stop_event.is_set():
                     break
-
-                card = self.try_load_task_card(task_path, TaskStep.BACKLOG)
-                if card is None:
-                    continue
-
                 try:
-                    if self.agent_resolver.should_manage_manually(card):
-                        continue
-                except ValueError as exc:
-                    self.block_task_for_issue(card, str(exc))
-                    continue
-
-                if not card.project_alias.strip():
-                    card = card.with_updated_project_alias(
-                        ProjectAliases.BLANK_WORKSPACE_ALIAS
-                    )
-                    self.log.info(
-                        f"Defaulted missing Project to `{card.project_alias}` for task: {card.path}"
-                    )
-
-                direct_repo_url = ProjectAliases.github_repo_url(card.project_alias)
-                if direct_repo_url:
-                    assignment = ProjectAssignment.repository(
-                        card.project_alias, direct_repo_url
-                    )
-                elif card.project_alias in project_map:
-                    assignment = ProjectAssignment.repository(
-                        card.project_alias, project_map[card.project_alias]
-                    )
-                elif ProjectAliases.is_blank(card.project_alias):
-                    assignment = ProjectAssignment.blank()
-                else:
-                    self.block_task_for_issue(
-                        card,
-                        f"Unknown project alias `{card.project_alias}` in projects.md. Use an alias from projects.md, a GitHub repo like `owner/repo`, or `Project: -` for an empty workspace.",
-                    )
-                    continue
-
-                self.start_or_resume_task(card, assignment)
+                    self.dispatch_backlog_card(task_path, project_map)
+                except OSError as exc:
+                    self.log.warn(f"Could not dispatch `{task_path}`: {exc}")
         finally:
             self.reconcile_lock.release()
+
+    def dispatch_backlog_card(self, task_path: str, project_map: "ProjectMap") -> None:
+        card = TaskCard.load(task_path, TaskStep.BACKLOG, self.paths)
+        if card.repo_path and any(
+            paths_overlap(card.repo_path, active) for active in self.get_active_repository_paths()
+        ):
+            return
+        try:
+            if self.agent_resolver.should_manage_manually(card):
+                return
+        except ValueError as exc:
+            self.block_task_for_issue(card, str(exc))
+            return
+
+        if not card.project_alias.strip():
+            card = card.with_updated_project_alias(ProjectAliases.BLANK_WORKSPACE_ALIAS)
+            self.log.info(f"Defaulted missing Project to `{card.project_alias}` for task: {card.path}")
+        repo_url = ProjectAliases.github_repo_url(card.project_alias)
+        if repo_url or card.project_alias in project_map:
+            assignment = ProjectAssignment.repository(card.project_alias, repo_url or project_map[card.project_alias])
+        elif ProjectAliases.is_blank(card.project_alias):
+            assignment = ProjectAssignment.blank()
+        else:
+            self.block_task_for_issue(
+                card,
+                f"Unknown project alias `{card.project_alias}` in projects.md. Use an alias from projects.md, "
+                "a GitHub repo like `owner/repo`, or `Project: -` for an empty workspace.",
+            )
+            return
+        self.start_or_resume_task(card, assignment)
 
     def ensure_board_scaffold(self) -> None:
         os.makedirs(self.paths.root, exist_ok=True)
@@ -621,6 +678,11 @@ class TaskOrchestrator:
         for directory in self.paths.required_directories:
             os.makedirs(directory, exist_ok=True)
 
+        template = Path(self.paths.task_template_path).relative_to(self.paths.root).as_posix()
+        self.ensure_file_exists(
+            os.path.join(self.paths.root, "README.md"),
+            f"# Kanban board\n\nSee context.md for board rules and {template} for the card format.\n",
+        )
         self.ensure_kanban_config(
             self.paths.kanban_marker_path,
             BoardTemplates.create_kanban_config(self.paths.kanban_folders),
@@ -666,145 +728,66 @@ class TaskOrchestrator:
         if not force and now - self.last_repository_sweep < REPOSITORY_SWEEP_INTERVAL_SECONDS:
             return
         self.last_repository_sweep = now
-        self.cache_completed_repositories()
-        self.trash_completed_blank_workspaces()
-        self.trash_orphan_repositories()
-
-    def cache_completed_repositories(self) -> None:
-        active_repo_paths = self.get_active_repository_paths()
-        references_by_repo: dict[str, list[TaskRepositoryReference]] = {}
-        for reference in self.load_task_repository_references():
-            references_by_repo.setdefault(normalize_path(reference.repo_path), []).append(reference)
-
-        for references in references_by_repo.values():
-            repo_path = os.path.abspath(references[0].repo_path)
-            if normalize_path(repo_path) in active_repo_paths:
-                continue
-            if not os.path.isdir(repo_path):
-                continue
-            if not path_startswith(repo_path, self.paths.projects_root):
-                continue
-            if any(not reference.is_confirmed for reference in references):
-                continue
-            if any(ProjectAliases.is_blank(reference.project_alias) for reference in references):
-                continue
-
-            alias = (
-                next(
-                    (
-                        reference.project_alias
-                        for reference in references
-                        if reference.project_alias and reference.project_alias.strip()
-                    ),
-                    None,
-                )
-                or self.get_managed_project_alias(repo_path)
-                or "unknown-project"
-            )
-            cache_project_dir = os.path.join(self.paths.cache_root, sanitize_file_name(alias))
-            os.makedirs(cache_project_dir, exist_ok=True)
-
-            destination = make_unique_directory_path(
-                cache_project_dir, os.path.basename(repo_path)
-            )
-            try:
-                self.workspace_mover.move_directory(repo_path, destination)
-            except (OSError, shutil.Error) as exc:
-                self.log.warn(
-                    f"Skipped moving completed repo to cache because it is locked or inaccessible: {repo_path} -> {destination}. {exc}"
-                )
-                continue
-
-            for reference in references:
-                if reference.managed_card:
-                    reference.managed_card.with_updated_repo_path(destination)
-            self.log.info(f"Moved completed repo to cache: {destination}")
-
-    def trash_orphan_repositories(self) -> None:
-        referenced_repo_paths = {
-            normalize_path(reference.repo_path)
-            for reference in self.load_task_repository_references()
-        }
-        active_repo_paths = self.get_active_repository_paths()
-        managed_repos = sorted(
-            {
-                normalize_path(path): path
-                for path in [
-                    *self.enumerate_managed_repositories(self.paths.projects_root),
-                    *self.enumerate_managed_repositories(self.paths.cache_root),
-                ]
-            }.items()
-        )
-
-        for normalized_repo_path, repo_path in managed_repos:
-            if normalized_repo_path in active_repo_paths:
-                continue
-            if normalized_repo_path in referenced_repo_paths:
-                continue
-
-            alias = self.get_managed_project_alias(repo_path) or "unassigned"
-            trash_project_dir = os.path.join(self.paths.trash_root, sanitize_file_name(alias))
-            os.makedirs(trash_project_dir, exist_ok=True)
-            destination = make_unique_directory_path(
-                trash_project_dir, os.path.basename(repo_path)
-            )
-            try:
-                self.workspace_mover.move_directory(repo_path, destination)
-            except (OSError, shutil.Error) as exc:
-                self.log.warn(
-                    f"Skipped moving orphaned repo to trash because it is locked or inaccessible: {repo_path} -> {destination}. {exc}"
-                )
-                continue
-
-            self.log.info(f"Moved orphaned repo to trash: {destination}")
-
-    def trash_completed_blank_workspaces(self) -> None:
-        for task_path in self.enumerate_step_tasks(TaskStep.CONFIRMED):
-            card = self.try_load_task_card(task_path, TaskStep.CONFIRMED)
-            if card:
-                self.trash_completed_blank_workspace(card)
-
-    def trash_completed_blank_workspace(self, card: "TaskCard") -> None:
-        if not card.is_confirmed or not ProjectAliases.is_blank(card.project_alias) or not card.repo_path:
-            return
-        repo_path = os.path.abspath(card.repo_path)
-        blank_projects_root = os.path.join(
-            self.paths.projects_root, ProjectAliases.BLANK_WORKSPACE_ALIAS
-        )
-        if (
-            not os.path.isdir(repo_path)
-            or path_equals(repo_path, blank_projects_root)
-            or not path_startswith(repo_path, blank_projects_root)
-        ):
-            return
-        normalized_repo_path = normalize_path(repo_path)
-        if normalized_repo_path in self.get_active_repository_paths():
-            return
-        references = [
-            reference
-            for reference in self.load_task_repository_references()
-            if normalize_path(reference.repo_path) == normalized_repo_path
-        ]
-        if any(not reference.is_confirmed for reference in references):
-            return
-
-        trash_project_dir = os.path.join(
-            self.paths.trash_root, ProjectAliases.BLANK_WORKSPACE_ALIAS
-        )
-        os.makedirs(trash_project_dir, exist_ok=True)
-        destination = make_unique_directory_path(trash_project_dir, os.path.basename(repo_path))
+        active_paths = self.get_active_repository_paths()
         try:
-            self.workspace_mover.move_directory(repo_path, destination)
-        except (OSError, shutil.Error) as exc:
-            self.log.warn(
-                f"Skipped moving blank workspace to trash because it is locked or inaccessible: {repo_path} -> {destination}. {exc}"
-            )
+            references = self.load_task_repository_references()
+        except OSError as exc:
+            self.log.warn(f"Deferred repository sweep because task references could not be read: {exc}")
             return
 
+        # Snapshot candidates before relocating any. A checkout moved to cache in this
+        # pass must not be reconsidered as an orphan under its new name.
+        roots = (self.paths.projects_root, self.paths.cache_root)
+        candidates = [(root, path) for root in roots for path in self.enumerate_managed_repositories(root)]
+        by_path: dict[str, list[TaskRepositoryReference]] = {}
         for reference in references:
-            if reference.managed_card:
-                reference.managed_card.with_updated_repo_path(destination)
-        self.log.info(f"Moved blank workspace to trash: {destination}")
+            by_path.setdefault(normalize_path(reference.repo_path), []).append(reference)
+
+        used = active_paths.union(by_path)
+        parents_of_used = {normalize_path(parent) for key in used for parent in Path(key).parents}
+        for root, path in candidates:
+            key = normalize_path(path)
+            if key in active_paths or key in parents_of_used:
+                continue
+            if any(normalize_path(parent) in used for parent in Path(key).parents):
+                continue
+            if has_linked_git_worktrees(path):
+                continue
+            owners = by_path.get(key, [])
+            if owners and (root == self.paths.cache_root or any(not owner.is_confirmed for owner in owners)):
+                continue
+            alias = os.path.basename(os.path.dirname(path))
+            keep_for_reuse = owners and not ProjectAliases.is_blank(alias)
+            destination_root = self.paths.cache_root if keep_for_reuse else self.paths.trash_root
+            try:
+                parent = self.managed_alias_directory(destination_root, alias)
+                destination = make_unique_directory_path(parent, os.path.basename(path))
+                self.relocate_workspace(path, destination, [owner.managed_card for owner in owners if owner.managed_card])
+            except (OSError, shutil.Error, ValueError) as exc:
+                self.log.warn(f"Deferred relocation of workspace `{path}`: {exc}")
+
+    def relocate_workspace(self, source: str, destination: str, cards: list["TaskCard"]) -> None:
+        self.workspace_mover.move_directory(source, destination)
+        updated: list[TaskCard] = []
+        try:
+            for card in cards:
+                card.with_updated_repo_path(destination)
+                updated.append(card)
+        except OSError:
+            self.workspace_mover.move_directory(destination, source)
+            for card in updated:
+                card.with_updated_repo_path(card.repo_path or "")
+            raise
+
+    @staticmethod
+    def managed_alias_directory(root: str, alias: str) -> str:
+        name = sanitize_file_name(alias)
+        if not name.strip(". "):
+            raise ValueError(f"Invalid workspace alias: {alias!r}")
+        path = os.path.join(root, name)
+        if is_directory_link(path):
+            raise OSError(f"Managed workspace alias is a directory link: {path}")
+        return path
 
     def reactivate_done_cards(self) -> None:
         for task_path in self.enumerate_step_tasks(TaskStep.DONE):
@@ -821,8 +804,12 @@ class TaskOrchestrator:
                     f"Done task still has unchanged Comments after requeue, leaving it done: {task_path}"
                 )
                 continue
+            try:
+                backlog_path = self.move_task(card, TaskStep.BACKLOG)
+            except OSError as exc:
+                self.log.warn(f"Could not requeue `{task_path}`: {exc}")
+                continue
             self.requeued_done_comment_fingerprints[normalized_task_path] = comments_fingerprint
-            backlog_path = self.move_task(card, TaskStep.BACKLOG)
             self.log.info(f"Requeued done task because Comments is non-empty: {backlog_path}")
             self.signal_scan()
 
@@ -868,8 +855,6 @@ class TaskOrchestrator:
             )
             return
 
-        doing_card = doing_card.with_updated_repo_path(repo_path)
-
         try:
             agent_kind = self.agent_resolver.select_agent_kind(doing_card)
         except Exception as exc:
@@ -885,111 +870,138 @@ class TaskOrchestrator:
                 return
             self.active_agents[doing_card.path] = active_agent
 
-        def run_agent() -> None:
+        def record_session(session_id: str) -> None:
             nonlocal doing_card
+            if session_id and session_id != doing_card.agent_id:
+                doing_card = doing_card.with_updated_agent_id(session_id, agent_kind)
+
+        def run_agent() -> None:
             try:
+                if self.stop_event.is_set():
+                    raise ShutdownRequested("shutdown before the agent started")
                 run_mode = AgentRunMode.RESUME if doing_card.agent_id else AgentRunMode.NEW
                 prompt = PromptFactory.build(
                     self.paths.root, doing_card.path, repo_path, run_mode, agent_kind
                 )
                 runner = AgentRunner.create(agent_kind, self.settings, self.paths, self.log)
+                runner.shutdown = self.stop_event
                 result = runner.run(
                     doing_card,
                     repo_path,
                     prompt,
-                    lambda session_id: self._record_agent_id(
-                        doing_card, session_id, agent_kind
-                    ),
+                    record_session,
                 )
-                if result.session_id and result.session_id != doing_card.agent_id:
-                    doing_card = doing_card.with_updated_agent_id(
-                        result.session_id, agent_kind
-                    )
+                record_session(result.session_id)
+                self.stop_event.check_force()
                 self.handle_agent_completion(doing_card, result, agent_kind)
             except Exception as exc:
-                self.log.error(f"Agent failure for `{doing_card.path}`: {exc}")
-                self.block_task_for_issue(
-                    doing_card,
-                    f"runner.py failure while running {agent_kind.value}: {exc}",
-                )
+                if isinstance(exc, ShutdownRequested) or self.stop_event.requests >= 2:
+                    restored = self.move_task(doing_card, TaskStep.BACKLOG)
+                    self.log.info(f"Interrupted task returned to backlog: {restored}")
+                else:
+                    self.log.error(f"Agent failure for `{doing_card.path}`: {exc}")
+                    self.block_task_for_issue(
+                        doing_card,
+                        f"runner.py failure while running {agent_kind.value}: {exc}",
+                    )
             finally:
                 with self.active_agents_lock:
                     self.active_agents.pop(doing_card.path, None)
                 self.signal_scan()
 
         thread = threading.Thread(target=run_agent, name=f"kanban-{agent_kind.value}", daemon=False)
+        try:
+            thread.start()
+        except RuntimeError as exc:
+            with self.active_agents_lock:
+                self.active_agents.pop(doing_card.path, None)
+            self.block_task_for_issue(doing_card, f"Could not start worker: {exc}")
+            return
+        self.agent_threads = [worker for worker in self.agent_threads if worker.is_alive()]
         self.agent_threads.append(thread)
-        thread.start()
-
-    def _record_agent_id(
-        self, card: "TaskCard", session_id: str, agent_kind: AgentKind
-    ) -> None:
-        if session_id and session_id != card.agent_id:
-            card.with_updated_agent_id(session_id, agent_kind)
 
     def ensure_working_repository(
         self, card: "TaskCard", assignment: ProjectAssignment
     ) -> str:
-        repo_base_dir = os.path.join(
-            self.paths.projects_root, sanitize_file_name(assignment.workspace_alias)
-        )
-        preferred_repo_folder_name = sanitize_file_name(os.path.splitext(card.file_name)[0])
+        repo_base_dir = self.managed_alias_directory(self.paths.projects_root, assignment.workspace_alias)
+        preferred_name = sanitize_file_name(os.path.splitext(card.file_name)[0]).rstrip(". ") or "item"
+        active = self.get_active_repository_paths()
 
-        if card.repo_path:
+        if card.repo_path and os.path.isdir(card.repo_path):
             recorded_path = os.path.abspath(card.repo_path)
-            if os.path.isdir(recorded_path):
-                if assignment.uses_blank_workspace:
-                    return recorded_path
-                if path_startswith(recorded_path, self.paths.cache_root):
-                    restored_path = make_unique_directory_path(
-                        repo_base_dir, preferred_repo_folder_name
-                    )
-                    try:
-                        self.workspace_mover.move_directory(recorded_path, restored_path)
-                        GitCli.refresh(restored_path, self.log, self.stop_event)
-                        return restored_path
-                    except (OSError, shutil.Error) as exc:
-                        self.log.warn(
-                            f"Skipped recorded cached repo because it is locked or inaccessible: {recorded_path} -> {restored_path}. {exc}"
-                        )
+            if any(paths_overlap(recorded_path, other) for other in active):
+                raise RuntimeError(f"Workspace is in use by another running task: {recorded_path}")
+            if (
+                not assignment.uses_blank_workspace
+                and path_startswith(recorded_path, self.paths.cache_root)
+                and not has_linked_git_worktrees(recorded_path)
+            ):
+                cache_parent = os.path.dirname(recorded_path)
+                if (
+                    not path_equals(os.path.dirname(cache_parent), self.paths.cache_root)
+                    or is_directory_link(cache_parent)
+                    or is_directory_link(recorded_path)
+                ):
+                    raise ValueError(f"Recorded cache path is not a managed checkout: {recorded_path}")
+                owners = self.load_task_repository_references()
+                cards = self.cache_cards_for_restore(recorded_path, card, owners)
+                if cards is not None:
+                    restored = make_unique_directory_path(repo_base_dir, preferred_name)
+                    self.relocate_workspace(recorded_path, restored, cards)
+                    recorded_path = restored
+            if not assignment.uses_blank_workspace:
                 GitCli.refresh(recorded_path, self.log, self.stop_event)
-                return recorded_path
+            return recorded_path
 
+        workspace = make_unique_directory_path(repo_base_dir, preferred_name)
         if assignment.uses_blank_workspace:
-            os.makedirs(repo_base_dir, exist_ok=True)
-            workspace_path = make_unique_directory_path(repo_base_dir, preferred_repo_folder_name)
-            os.makedirs(workspace_path, exist_ok=True)
-            return workspace_path
+            os.mkdir(workspace)
+            card.with_updated_repo_path(workspace)
+            return workspace
 
-        cache_project_dir = os.path.join(
-            self.paths.cache_root, sanitize_file_name(card.project_alias)
-        )
-        if os.path.isdir(cache_project_dir):
-            skipped_cache_count = 0
-            first_cache_skip = None
-            for reusable_repo in self.enumerate_reusable_cache_repositories(cache_project_dir):
-                restored_path = make_unique_directory_path(
-                    repo_base_dir, preferred_repo_folder_name
-                )
-                try:
-                    self.workspace_mover.move_directory(reusable_repo, restored_path)
-                    GitCli.refresh(restored_path, self.log, self.stop_event)
-                    return restored_path
-                except (OSError, shutil.Error) as exc:
-                    skipped_cache_count += 1
-                    if first_cache_skip is None:
-                        first_cache_skip = f"{reusable_repo}: {exc}"
+        cache_parent = self.managed_alias_directory(self.paths.cache_root, assignment.workspace_alias)
+        candidates = self.enumerate_reusable_cache_repositories(cache_parent) if os.path.isdir(cache_parent) else []
+        references = []
+        if candidates:
+            try:
+                references = self.load_task_repository_references()
+            except OSError as exc:
+                self.log.warn(f"Skipping cache reuse because task references could not be read: {exc}")
+                candidates = []
+        for cached in candidates:
+            if any(paths_overlap(cached, other) for other in active):
+                continue
+            cards = self.cache_cards_for_restore(cached, card, references)
+            if cards is None:
+                continue
+            try:
+                self.relocate_workspace(cached, workspace, cards)
+            except (OSError, shutil.Error) as exc:
+                if os.path.lexists(workspace):
+                    raise
+                self.log.warn(f"Could not restore cached checkout `{cached}`: {exc}")
+                continue
+            GitCli.refresh(workspace, self.log, self.stop_event)
+            return workspace
 
-            if skipped_cache_count:
-                self.log.warn(
-                    f"Skipped {skipped_cache_count} cached repo(s) for `{card.project_alias}` because they are locked or inaccessible; cloning fresh. First failure: {first_cache_skip}"
-                )
+        self.log.info(f"Cloning fresh repository for task `{card.path}` into `{workspace}`.")
+        GitCli.clone(assignment.repo_url or "", workspace, self.log, self.stop_event)
+        card.with_updated_repo_path(workspace)
+        return workspace
 
-        os.makedirs(repo_base_dir, exist_ok=True)
-        repo_path = make_unique_directory_path(repo_base_dir, preferred_repo_folder_name)
-        self.log.info(f"Cloning fresh repository for task `{card.path}` into `{repo_path}`.")
-        GitCli.clone(assignment.repo_url or "", repo_path, self.log, self.stop_event)
-        return repo_path
+    @staticmethod
+    def cache_cards_for_restore(
+        path: str, card: "TaskCard", references: list[TaskRepositoryReference]
+    ) -> list["TaskCard"] | None:
+        cards = [card]
+        for reference in references:
+            if path_equals(reference.task_path, card.path) or not paths_overlap(reference.repo_path, path):
+                continue
+            if not reference.is_confirmed or not path_equals(reference.repo_path, path):
+                return None
+            if reference.managed_card:
+                cards.append(reference.managed_card)
+        return cards
 
     def enumerate_reusable_cache_repositories(self, cache_project_dir: str) -> list[str]:
         try:
@@ -1002,7 +1014,9 @@ class TaskOrchestrator:
         for name in names:
             path = os.path.join(cache_project_dir, name)
             try:
-                if os.path.isdir(path):
+                if is_directory_link(path) or not os.path.isdir(os.path.join(path, ".git")):
+                    continue
+                if not has_linked_git_worktrees(path):
                     candidates.append((os.path.getmtime(path), path))
             except OSError as exc:
                 self.log.warn(f"Skipped cached repo metadata because it is inaccessible: {path}. {exc}")
@@ -1014,7 +1028,7 @@ class TaskOrchestrator:
         self, card: "TaskCard", result: AgentRunResult, agent_kind: AgentKind
     ) -> None:
         if result.exit_code != 0:
-            detail = opencode_failure_message(result) if agent_kind == AgentKind.OPENCODE else ""
+            detail = result.failure_detail
             self.block_task_for_issue(
                 card,
                 f"{agent_kind.value} exited with code {result.exit_code}."
@@ -1058,8 +1072,12 @@ class TaskOrchestrator:
         )
 
     def block_task_for_issue(self, card: "TaskCard", issue: str) -> None:
-        updated_card = card.append_comment_topic(f"[runner.py] {issue}")
-        blocked_path = self.move_task(updated_card, TaskStep.BLOCKED)
+        try:
+            updated_card = card.append_comment_topic(f"[runner.py] {issue}")
+            blocked_path = self.move_task(updated_card, TaskStep.BLOCKED)
+        except OSError as exc:
+            self.log.error(f"Could not record a blocker for `{card.path}`: {exc}. Reason: {issue}")
+            return
         self.log.warn(f"Moved task to blocked: {blocked_path}. Reason: {issue}")
         self.notifications.show("Task blocked", os.path.basename(blocked_path), blocked_path)
 
@@ -1088,49 +1106,43 @@ class TaskOrchestrator:
             for file_name in files:
                 if file_name.lower().endswith(".md"):
                     result.append(os.path.join(current_root, file_name))
-        return sorted(result, key=lambda item: normalize_path(os.path.relpath(item, root)))
+        result.sort(key=os.path.normcase)
+        if step == TaskStep.BACKLOG and len(result) > 1:
+            try:
+                priorities = backlog_priorities(read_text(self.paths.kanban_marker_path))
+            except OSError as exc:
+                self.log.warn(f"Could not read backlog priorities: {exc}")
+            else:
+                result.sort(key=lambda path: priorities.get(
+                    os.path.normcase(os.path.relpath(path, root)), len(priorities)
+                ))
+        return result
 
     def load_task_repository_references(self) -> list[TaskRepositoryReference]:
         references: list[TaskRepositoryReference] = []
-        if not os.path.isdir(self.paths.tasks_root):
-            return references
 
-        for current_root, _dirs, files in os.walk(self.paths.tasks_root):
+        def raise_walk_error(exc: OSError) -> None:
+            raise exc
+
+        infrastructure = {"projects", "cache", "trash", "logs", "knowledge", "__pycache__"}
+        for current_root, dirs, files in os.walk(self.paths.tasks_root, onerror=raise_walk_error):
+            if self.paths.uses_root_board and current_root == self.paths.tasks_root:
+                dirs[:] = [name for name in dirs if not name.startswith(".") and name.lower() not in infrastructure]
             for file_name in sorted(files):
                 if not file_name.lower().endswith(".md"):
                     continue
                 task_path = os.path.join(current_root, file_name)
                 if self.is_task_template_path(task_path):
                     continue
-                step = self.try_infer_managed_task_step(task_path)
-                managed_card = self.try_load_task_card(task_path, step) if step else None
-                if managed_card and managed_card.repo_path:
-                    references.append(
-                        TaskRepositoryReference(
-                            managed_card.path,
-                            managed_card.project_alias,
-                            os.path.abspath(managed_card.repo_path),
-                            managed_card.is_confirmed,
-                            managed_card,
-                        )
-                    )
+                content = read_board_markdown(task_path)
+                repo_path = TaskCard.read_metadata_value(content, "Repo")
+                if not repo_path:
                     continue
-                try:
-                    content = read_text(task_path)
-                    repo_path = TaskCard.read_metadata_value(content, "Repo")
-                    if not repo_path:
-                        continue
-                    references.append(
-                        TaskRepositoryReference(
-                            task_path,
-                            TaskCard.read_metadata_value(content, "Project"),
-                            os.path.abspath(repo_path),
-                            False,
-                            None,
-                        )
-                    )
-                except Exception as exc:
-                    self.log.warn(f"Skipping unreadable task reference `{task_path}`: {exc}")
+                step = self.try_infer_managed_task_step(task_path)
+                card = TaskCard(task_path, step, self.paths, content) if step else None
+                references.append(TaskRepositoryReference(
+                    task_path, os.path.abspath(repo_path), step == TaskStep.CONFIRMED, card,
+                ))
         return references
 
     def try_infer_managed_task_step(self, task_path: str) -> TaskStep | None:
@@ -1168,7 +1180,7 @@ class TaskOrchestrator:
         for alias_name in alias_names:
             alias_dir = os.path.join(root, alias_name)
             try:
-                if not os.path.isdir(alias_dir):
+                if is_directory_link(alias_dir) or not os.path.isdir(alias_dir):
                     continue
                 repo_names = sorted(os.listdir(alias_dir), key=str.lower if IS_WINDOWS else None)
             except OSError as exc:
@@ -1178,27 +1190,23 @@ class TaskOrchestrator:
             for repo_name in repo_names:
                 repo_dir = os.path.join(alias_dir, repo_name)
                 try:
-                    if os.path.isdir(repo_dir):
+                    if not is_directory_link(repo_dir) and os.path.isdir(repo_dir):
                         result.append(os.path.abspath(repo_dir))
                 except OSError as exc:
                     self.log.warn(f"Skipped managed repository because it is inaccessible: {repo_dir}. {exc}")
         return result
 
-    def get_managed_project_alias(self, repo_path: str) -> str | None:
-        for root in [self.paths.projects_root, self.paths.cache_root, self.paths.trash_root]:
-            if not path_startswith(repo_path, root):
-                continue
-            relative_path = os.path.relpath(repo_path, root)
-            segments = [
-                segment for segment in re.split(r"[\\/]+", relative_path) if segment
-            ]
-            if segments:
-                return segments[0]
-        return None
-
     def _join_agent_threads(self) -> None:
+        announced = 0
         for thread in list(self.agent_threads):
-            thread.join()
+            while thread.is_alive():
+                if self.stop_event.requests > announced:
+                    announced = self.stop_event.requests
+                    if announced == 1:
+                        self.log.info("Waiting for active agents. Press Ctrl+C again to stop them and return their cards to backlog.")
+                    else:
+                        self.log.info("Stopping active agents and returning interrupted cards to backlog.")
+                thread.join(timeout=0.2)
 
 
 class WorkspaceMoveBridge:
@@ -1349,17 +1357,22 @@ class RunnerStatusServer:
         self.thread: threading.Thread | None = None
         self.port = 0
 
-    def start(self) -> bool:
+    def check_or_start(self, *, listen: bool) -> bool:
         if self.socket is not None:
             return True
+        self.stop_event.clear()
         for port in candidate_status_ports(self.root_path):
+            listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             try:
-                listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                 if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
                     listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
                 else:
                     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 listener.bind(("127.0.0.1", port))
+                if not listen:
+                    # Older watch processes advertise ownership only through a status endpoint.
+                    listener.close()
+                    continue
                 listener.listen()
                 listener.settimeout(0.5)
                 self.socket = listener
@@ -1369,6 +1382,7 @@ class RunnerStatusServer:
                 self.log.info(f"Runner status endpoint listening on 127.0.0.1:{port}")
                 return True
             except OSError:
+                listener.close()
                 existing = self._read_existing_status(port)
                 if (
                     existing
@@ -1382,18 +1396,16 @@ class RunnerStatusServer:
                         + "; exiting duplicate runner."
                     )
                     return False
-                try:
-                    listener.close()
-                except Exception:
-                    pass
-        self.log.warn("Failed to start runner status endpoint; all candidate localhost ports are in use.")
+        if listen:
+            self.log.warn("Failed to start runner status endpoint; all candidate localhost ports are in use.")
         return True
 
     def _read_existing_status(self, port: int) -> dict[str, object] | None:
         try:
             with socket.create_connection(("127.0.0.1", port), timeout=0.25) as client:
                 client.settimeout(0.5)
-                data = client.recv(4096).decode(ENCODING, "replace").strip()
+                with client.makefile("rb") as stream:
+                    data = stream.readline(8192).decode(ENCODING, "replace").strip()
         except OSError:
             return None
         if not data:
@@ -1414,6 +1426,8 @@ class RunnerStatusServer:
                 pass
         if self.thread is not None:
             self.thread.join(timeout=1.0)
+        self.socket = None
+        self.thread = None
 
     def _accept_loop(self) -> None:
         while not self.stop_event.is_set() and self.socket is not None:
@@ -1423,7 +1437,8 @@ class RunnerStatusServer:
                 continue
             except OSError:
                 break
-            threading.Thread(target=self._write_status, args=(client,), daemon=True).start()
+            client.settimeout(0.5)
+            self._write_status(client)
 
     def _write_status(self, client: socket.socket) -> None:
         with client:
@@ -1579,6 +1594,7 @@ class AgentRunner:
         self.settings = settings
         self.paths = paths
         self.log = log
+        self.shutdown = RunnerShutdown()
 
     @staticmethod
     def create(
@@ -1630,7 +1646,8 @@ class AgentRunner:
             for index, arg in enumerate(args)
         ]
         self.log.info(f"Starting {label}: {' '.join(quote_arg(arg) for arg in log_args)}")
-        process = subprocess.Popen(
+        with owned_agent_process(
+            self.shutdown,
             args,
             cwd=repo_path,
             env={**os.environ, **env_overrides} if env_overrides else None,
@@ -1640,31 +1657,38 @@ class AgentRunner:
             text=True,
             encoding=ENCODING,
             errors="replace",
-        )
-        stdout_lines: list[str] = []
-        stderr_lines: list[str] = []
+        ) as (process, kill_tree):
+            return self._communicate(
+                process, kill_tree, prompt, parse_line, label, on_session_started,
+                discover_session_id, session_discovery_timeout_seconds,
+            )
+
+    def _communicate(
+        self, process: subprocess.Popen, kill_tree: Callable[[], None],
+        prompt: str, parse_line: Callable[[str, dict[str, str]], None], label: str,
+        on_session_started: Callable[[str], None] | None,
+        discover_session_id: Callable[[], str | None] | None,
+        session_discovery_timeout_seconds: float,
+    ) -> AgentRunResult:
+        stdout_lines: deque[str] = deque(maxlen=OUTPUT_TAIL_LINES)
+        stderr_lines: deque[str] = deque(maxlen=OUTPUT_TAIL_LINES)
         state = {"session_id": "", "final_agent_message": ""}
-        session_reported = False
+        reported_session_id = ""
         session_lock = threading.Lock()
+        discovery_stop = threading.Event()
+        worker_errors: list[Exception] = []
 
         def report_session_id(session_id: str) -> None:
-            nonlocal session_reported
+            nonlocal reported_session_id
             if not session_id:
                 return
             with session_lock:
-                if not state.get("session_id"):
-                    state["session_id"] = session_id
-                if session_reported:
+                if reported_session_id:
                     return
-                session_reported = True
+                reported_session_id = session_id
+                discovery_stop.set()
             if on_session_started:
                 on_session_started(session_id)
-
-        if write_prompt_to_stdin:
-            assert process.stdin is not None
-            process.stdin.write(prompt)
-            process.stdin.flush()
-            process.stdin.close()
 
         assert process.stdout is not None
         assert process.stderr is not None
@@ -1672,72 +1696,95 @@ class AgentRunner:
         def read_stdout() -> None:
             for raw_line in process.stdout:
                 line = raw_line.rstrip("\r\n")
-                stdout_lines.append(line)
+                stdout_lines.append(output_excerpt(line))
                 parse_line(line, state)
                 report_session_id(state.get("session_id", ""))
 
         def read_stderr() -> None:
             for raw_line in process.stderr:
                 line = raw_line.rstrip("\r\n")
-                stderr_lines.append(line)
+                stderr_lines.append(output_excerpt(line))
                 self.log.warn(f"{label} stderr: {line}")
 
-        discovery_stop = threading.Event()
-
         def discover_session() -> None:
+            assert discover_session_id is not None
             deadline = time.monotonic() + session_discovery_timeout_seconds
-            while (
-                discover_session_id
-                and not discovery_stop.is_set()
-                and time.monotonic() < deadline
-            ):
-                if state.get("session_id"):
-                    return
+            while not discovery_stop.is_set() and time.monotonic() < deadline:
                 session_id = discover_session_id()
                 if session_id:
                     report_session_id(session_id)
                     return
-                discovery_stop.wait(0.5)
-            if (
-                discover_session_id
-                and not discovery_stop.is_set()
-                and not state.get("session_id")
-                and process.poll() is None
-            ):
+                discovery_stop.wait(max(0, min(0.5, deadline - time.monotonic())))
+            if not discovery_stop.is_set() and process.poll() is None:
                 self.log.warn(
                     f"{label} did not report a session id within "
                     f"{session_discovery_timeout_seconds:g} seconds; terminating it so the task can be retried."
                 )
-                terminate_process_tree(process.pid)
+                kill_tree()
 
-        stdout_thread = threading.Thread(target=read_stdout)
-        stderr_thread = threading.Thread(target=read_stderr)
-        discovery_thread: threading.Thread | None = None
-        stdout_thread.start()
-        stderr_thread.start()
+        def run_worker(work: Callable[[], None]) -> None:
+            try:
+                work()
+            except Exception as exc:
+                worker_errors.append(exc)
+                kill_tree()
+
+        def write_prompt() -> None:
+            if process.stdin is not None:
+                try:
+                    with process.stdin:
+                        process.stdin.write(prompt)
+                except OSError as exc:
+                    # Windows can report EINVAL when the child closes its stdin.
+                    if not isinstance(exc, BrokenPipeError) and not (IS_WINDOWS and exc.errno == errno.EINVAL):
+                        raise
+
+        workers = [read_stdout, read_stderr]
+        if process.stdin is not None:
+            workers.append(write_prompt)
         if discover_session_id:
-            discovery_thread = threading.Thread(
-                target=discover_session,
-                name=f"{label}-session-discovery",
-                daemon=True,
-            )
-            discovery_thread.start()
-        exit_code = process.wait()
-        stdout_thread.join()
-        stderr_thread.join()
-        discovery_stop.set()
-        if discovery_thread:
-            discovery_thread.join(timeout=1)
+            workers.append(discover_session)
+        threads: list[threading.Thread] = []
+        try:
+            for work in workers:
+                thread = threading.Thread(target=run_worker, args=(work,), name=f"{label}-{work.__name__}")
+                thread.start()
+                threads.append(thread)
+            while process.poll() is None:
+                self.shutdown.check_force()
+                try:
+                    process.wait(timeout=0.2)
+                except subprocess.TimeoutExpired:
+                    pass
+        finally:
+            discovery_stop.set()
+            if process.poll() is None:
+                kill_tree()
+            exit_code = process.wait()
+            killed = False
+            for thread in threads:
+                while thread.is_alive():
+                    if self.shutdown.requests >= 2 and not killed:
+                        kill_tree()  # A descendant can hold a pipe after the leader has exited.
+                        killed = True
+                    thread.join(timeout=0.2)
+            for stream in (process.stdin, process.stdout, process.stderr):
+                if stream is not None and not stream.closed:
+                    stream.close()
+        self.shutdown.check_force()
+        if worker_errors:
+            raise worker_errors[0]
 
-        for line in stdout_lines[-10:]:
+        for line in stdout_lines:
             self.log.info(f"{label} stdout: {line}")
 
         return AgentRunResult(
             exit_code,
-            state.get("session_id", ""),
+            reported_session_id,
             state.get("final_agent_message", ""),
-            stdout_lines,
-            stderr_lines,
+            list(stdout_lines),
+            list(stderr_lines),
+            state.get("failure_detail", ""),
         )
 
 
@@ -1885,9 +1932,8 @@ class OpencodeRunner(AgentRunner):
         model_spec = card.model_spec or (
             None if card.agent_id else self.settings.default_models.get(AgentKind.OPENCODE)
         )
-        existing_session_ids = OpencodeSessions.session_ids_for_workdir(
-            executable, repo_path
-        )
+        sessions = OpencodeSessions(executable, self.shutdown)
+        existing_session_ids = sessions.session_ids_for_workdir(repo_path) if not card.agent_id else set()
         prompt_file = os.path.join(
             repo_path, f".kanban-runner-prompt-{hash_path(card.path)}.md"
         )
@@ -1928,22 +1974,16 @@ class OpencodeRunner(AgentRunner):
             discover_session_id=(
                 None
                 if card.agent_id
-                else lambda: OpencodeSessions.find_new_session_id_for_workdir(
-                    executable, repo_path, existing_session_ids
+                else lambda: sessions.find_new_session_id_for_workdir(
+                    repo_path, existing_session_ids
                 )
             ),
         )
         if not result.final_agent_message:
             session_id = result.session_id or card.agent_id
-            final_message = OpencodeSessions.final_assistant_message(executable, session_id)
+            final_message = sessions.final_assistant_message(session_id)
             if final_message:
-                result = AgentRunResult(
-                    result.exit_code,
-                    result.session_id,
-                    final_message,
-                    result.stdout_lines,
-                    result.stderr_lines,
-                )
+                result = replace(result, final_agent_message=final_message)
 
         # Keep the attachment for failed or blocked sessions resumed in OpenCode.
         if result.exit_code == 0 and PromptFactory.parse_status(result.final_agent_message) == AgentOutcome.DONE:
@@ -2009,13 +2049,7 @@ class DevinRunner(AgentRunner):
                 or devin_session_id_from_export(export_file)
             )
             if final_message or session_id != result.session_id:
-                return AgentRunResult(
-                    result.exit_code,
-                    session_id,
-                    final_message,
-                    result.stdout_lines,
-                    result.stderr_lines,
-                )
+                return replace(result, session_id=session_id, final_agent_message=final_message)
             return result
         finally:
             for temporary_file in [prompt_file, export_file]:
@@ -2054,11 +2088,9 @@ class DeepSeekRunner(AgentRunner):
         else:
             args = [executable, "-p", prompt_arg]
         try:
-            result = self._run_deepcode_pty_process(
+            return self._run_deepcode_pty_process(
                 args,
                 repo_path,
-                prompt_arg,
-                parse_deepcode_line,
                 "DeepSeek",
                 on_session_started,
                 redacted_arg_indexes={args.index(prompt_arg)},
@@ -2077,27 +2109,11 @@ class DeepSeekRunner(AgentRunner):
                 os.remove(prompt_file)
             except OSError:
                 pass
-        if result.final_agent_message:
-            return result
-
-        session_id = result.session_id or card.agent_id
-        final_message = DeepCodeSessions.final_assistant_message(repo_path, session_id)
-        if not final_message:
-            return result
-        return AgentRunResult(
-            result.exit_code,
-            result.session_id,
-            final_message,
-            result.stdout_lines,
-            result.stderr_lines,
-        )
 
     def _run_deepcode_pty_process(
         self,
         args: list[str],
         repo_path: str,
-        prompt: str,
-        parse_line: Callable[[str, dict[str, str]], None],
         label: str,
         on_session_started: Callable[[str], None] | None,
         redacted_arg_indexes: set[int] | None = None,
@@ -2124,30 +2140,14 @@ class DeepSeekRunner(AgentRunner):
         if env_overrides:
             env.update(env_overrides)
 
+        turn = DeepCodeTurn(repo_path, initial_session_id, resumed=True) if initial_session_id else None
+        self.shutdown.check_force()
         process = PtyProcess.spawn(args, cwd=repo_path, env=env, dimensions=(40, 140))
-        stdout_lines: list[str] = []
-        stderr_lines: list[str] = []
-        state = {"session_id": initial_session_id, "final_agent_message": ""}
-        session_reported = False
-        session_lock = threading.Lock()
+        stdout_lines: deque[str] = deque(maxlen=OUTPUT_TAIL_LINES)
+        stderr_lines: deque[str] = deque(maxlen=OUTPUT_TAIL_LINES)
+        final_message = ""
         output_lock = threading.Lock()
         stop_reader = threading.Event()
-
-        def report_session_id(session_id: str) -> None:
-            nonlocal session_reported
-            if not session_id:
-                return
-            with session_lock:
-                if not state.get("session_id"):
-                    state["session_id"] = session_id
-                if session_reported:
-                    return
-                session_reported = True
-            if on_session_started:
-                on_session_started(session_id)
-
-        if initial_session_id:
-            report_session_id(initial_session_id)
 
         def read_pty_output() -> None:
             pending = ""
@@ -2163,17 +2163,17 @@ class DeepSeekRunner(AgentRunner):
                 text = strip_ansi(chunk).replace("\r", "\n")
                 pending += text
                 parts = pending.split("\n")
-                pending = parts.pop() if parts else ""
+                pending = output_excerpt(parts.pop())
                 with output_lock:
                     for raw_line in parts:
                         line = raw_line.strip()
                         if not line:
                             continue
-                        stdout_lines.append(line)
+                        stdout_lines.append(output_excerpt(line))
             if pending.strip():
                 line = pending.strip()
                 with output_lock:
-                    stdout_lines.append(line)
+                    stdout_lines.append(output_excerpt(line))
 
         output_thread = threading.Thread(
             target=read_pty_output,
@@ -2184,30 +2184,30 @@ class DeepSeekRunner(AgentRunner):
 
         completed = False
         completed_with_status = False
+        terminated_for_completion = False
         failed = False
         try:
-            while process.isalive():
-                if discover_session_id and not state.get("session_id"):
-                    report_session_id(discover_session_id() or "")
-                session_id = state.get("session_id", "")
-                if session_id:
-                    final_message = DeepCodeSessions.final_assistant_record_message(
-                        repo_path, session_id
-                    )
-                    if final_message:
-                        state["final_agent_message"] = final_message
-                    session_status = DeepCodeSessions.session_status(repo_path, session_id)
-                    if session_status in {"completed", "failed", "interrupted"}:
+            if turn and on_session_started:
+                on_session_started(turn.session_id)
+            while True:
+                alive = process.isalive()
+                if not turn and discover_session_id:
+                    session_id = discover_session_id()
+                    if session_id:
+                        turn = DeepCodeTurn(repo_path, session_id, resumed=False)
+                        if on_session_started:
+                            on_session_started(session_id)
+                if self.shutdown.requests >= 2:
+                    break
+                if turn:
+                    turn.poll()
+                    final_message = turn.record_reply or turn.index_reply
+                    if turn.status in {"completed", "failed", "interrupted"}:
                         completed = True
-                        failed = session_status == "failed"
-                    elif session_status == "waiting_for_user":
-                        questions = DeepCodeSessions.pending_user_questions(
-                            repo_path, session_id
-                        )
-                        question_summary = "; ".join(questions)
-                        if not question_summary:
-                            question_summary = "Deep Code asked for user input."
-                        state["final_agent_message"] = (
+                        failed = turn.status == "failed"
+                    elif turn.status == "waiting_for_user":
+                        question_summary = "; ".join(turn.questions) or "User input is needed."
+                        final_message = (
                             "ORCHESTRATOR_STATUS: BLOCKED\n"
                             f"ORCHESTRATOR_SUMMARY: Deep Code asked for user input: {question_summary}"
                         )
@@ -2217,10 +2217,7 @@ class DeepSeekRunner(AgentRunner):
                             f"{label} entered waiting_for_user: {question_summary}"
                         )
                         break
-                parsed_status = PromptFactory.parse_status(
-                    state.get("final_agent_message", "")
-                )
-                if session_id and parsed_status != AgentOutcome.UNKNOWN:
+                if PromptFactory.parse_status(final_message) != AgentOutcome.UNKNOWN:
                     completed = True
                     completed_with_status = True
                     self.log.info(
@@ -2232,11 +2229,21 @@ class DeepSeekRunner(AgentRunner):
                         f"{label} session reached terminal state; terminating Deep Code TUI."
                     )
                     break
+                if not alive:
+                    break
                 time.sleep(0.5)
         finally:
-            if completed and process.isalive():
+            if process.isalive():
                 try:
-                    process.terminate(force=True)
+                    if self.shutdown.requests >= 2:
+                        try:
+                            terminate_process_tree(process.pid)
+                        finally:
+                            if process.isalive():
+                                process.terminate(force=True)
+                    else:
+                        process.terminate(force=True)
+                    terminated_for_completion = completed
                 except Exception as exc:
                     stderr_lines.append(f"Failed to terminate Deep Code PTY: {exc}")
             stop_reader.set()
@@ -2254,18 +2261,25 @@ class DeepSeekRunner(AgentRunner):
                 except Exception:
                     exit_code = 0 if completed_with_status else 1
         output_thread.join(timeout=2)
+        self.shutdown.check_force()
 
-        for line in stdout_lines[-10:]:
+        stdout_tail = list(stdout_lines)
+        stderr_tail = list(stderr_lines)
+        for line in stdout_tail:
             self.log.info(f"{label} stdout: {line}")
-        for line in stderr_lines:
+        for line in stderr_tail:
             self.log.warn(f"{label} stderr: {line}")
 
+        if failed and not exit_code:
+            exit_code = 1
+        elif terminated_for_completion and not failed:
+            exit_code = 0
         return AgentRunResult(
-            0 if completed and not failed else int(exit_code or 0),
-            state.get("session_id", ""),
-            state.get("final_agent_message", ""),
-            stdout_lines,
-            stderr_lines,
+            int(exit_code or 0),
+            turn.session_id if turn else "",
+            final_message,
+            stdout_tail,
+            stderr_tail,
         )
 
 
@@ -2346,8 +2360,20 @@ class NotificationService:
             )
 
 
+def decode_board_markdown(data: bytes) -> str:
+    try:
+        text = data.decode(ENCODING)
+    except UnicodeDecodeError:
+        text = data.decode(ENCODING, errors="surrogateescape").translate(CARD_BYTE_FALLBACK)
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def read_board_markdown(path: str) -> str:
+    return decode_board_markdown(Path(path).read_bytes())
+
+
 class TaskCard:
-    metadata_regex = re.compile(r"^(?P<key>[A-Za-z][A-Za-z0-9 _-]*):[ \t]*(?P<value>.*)$", re.M)
+    _write_lock = threading.Lock()
 
     def __init__(self, path: str, step: TaskStep, paths: BoardPaths, content: str) -> None:
         self.path = path
@@ -2355,6 +2381,7 @@ class TaskCard:
         self.paths = paths
         self.content = content
         self.file_name = os.path.basename(path)
+        self._sections = CardSections(content)
         self.project_alias = self.get_metadata_value("Project") or ""
         self.agent_id = self.get_metadata_value("Agent")
         self.repo_path = self.get_metadata_value("Repo")
@@ -2391,15 +2418,14 @@ class TaskCard:
 
     @staticmethod
     def load(path: str, step: TaskStep, paths: BoardPaths) -> "TaskCard":
-        return TaskCard(path, step, paths, read_text(path))
+        return TaskCard(path, step, paths, read_board_markdown(path))
 
     @staticmethod
     def read_metadata_value(content: str, key: str) -> str | None:
-        for match in TaskCard.metadata_regex.finditer(content):
-            if match.group("key").strip().lower() == key.lower():
-                value = match.group("value").strip()
-                return value or None
-        return None
+        match = find_metadata_line(content, key)
+        if match is None:
+            return None
+        return match.group(1).strip() or None
 
     def get_metadata_value(self, key: str) -> str | None:
         return self.read_metadata_value(self.content, key)
@@ -2413,55 +2439,94 @@ class TaskCard:
         return parse_model_spec(self.model_value)
 
     def get_section_body(self, heading: str, level: int = 2) -> str:
-        return get_section_body(self.content, heading, level)
-
-    def current_template_content(self) -> str:
-        try:
-            return ensure_task_template(read_text(self.path))
-        except OSError:
-            return ensure_task_template(self.content)
+        return self._sections.body(heading, level)
 
     def with_updated_agent_id(
         self, agent_id: str, agent_kind: AgentKind | None = None
     ) -> "TaskCard":
-        updated = self.current_template_content()
-        updated = set_metadata_value(updated, "Agent", agent_id)
-        if agent_kind in {AgentKind.DEEPSEEK, AgentKind.DEVIN}:
-            updated = set_metadata_value(updated, "Agent Kind", agent_kind.value)
-        self.write(updated)
-        return TaskCard.load(self.path, self.step, self.paths)
+        def update(content: str) -> str:
+            content = set_metadata_value(ensure_task_template(content), "Agent", agent_id)
+            if agent_kind in {AgentKind.DEEPSEEK, AgentKind.DEVIN}:
+                content = set_metadata_value(content, "Agent Kind", agent_kind.value)
+            return content
+
+        return self._update(update)
 
     def with_updated_agent_kind(self, agent_kind: AgentKind) -> "TaskCard":
         return self
 
     def with_updated_project_alias(self, project_alias: str) -> "TaskCard":
-        updated = self.current_template_content()
-        updated = set_metadata_value(updated, "Project", project_alias)
-        self.write(updated)
-        return TaskCard.load(self.path, self.step, self.paths)
+        return self._update(lambda content: set_metadata_value(ensure_task_template(content), "Project", project_alias))
 
     def with_updated_repo_path(self, repo_path: str) -> "TaskCard":
-        updated = self.current_template_content()
-        updated = set_metadata_value(updated, "Repo", repo_path)
-        self.write(updated)
-        return TaskCard.load(self.path, self.step, self.paths)
+        return self._update(lambda content: set_metadata_value(ensure_task_template(content), "Repo", repo_path))
 
     def append_comment_topic(self, note: str) -> "TaskCard":
-        updated = self.current_template_content()
-        existing = get_section_body(updated, "Comments")
         topic = format_comment_topic(note)
-        new_comments = topic if not existing.strip() else existing.rstrip() + "\n===\n" + topic
-        updated = set_section_body(updated, "Comments", new_comments)
-        self.write(updated)
-        return TaskCard.load(self.path, self.step, self.paths)
+
+        def append(content: str) -> str:
+            content = ensure_task_template(content)
+            existing = get_section_body(content, "Comments")
+            comments = topic if not existing.strip() else existing.rstrip() + "\n===\n" + topic
+            return set_section_body(content, "Comments", comments)
+
+        return self._update(append)
 
     def write(self, content: str) -> None:
-        write_text(self.path, content)
+        def replace_snapshot(current: str) -> str:
+            if current != self.content:
+                raise BlockingIOError(errno.EAGAIN, "Task card changed since it was loaded", self.path)
+            return content
+
+        self._update(replace_snapshot)
+
+    def _update(self, edit: Callable[[str], str]) -> "TaskCard":
+        with self._write_lock:
+            for _ in range(3):
+                target = Path(self.path).resolve(strict=True)
+                with target.open("r+b") as source:
+                    original_stat = os.fstat(source.fileno())
+                    original_bytes = source.read()
+                original = decode_board_markdown(original_bytes)
+                updated = edit(original)
+                if updated == original:
+                    return TaskCard(self.path, self.step, self.paths, original)
+
+                temporary = None
+                try:
+                    with tempfile.NamedTemporaryFile(
+                        mode="w", encoding=ENCODING, newline="\n", dir=target.parent,
+                        prefix=".kanban-card-", suffix=".tmp", delete=False,
+                    ) as staged:
+                        temporary = Path(staged.name)
+                        staged.write(updated)
+                    temporary.chmod(stat.S_IMODE(original_stat.st_mode))
+
+                    # Editors may replace a card or save it in place while the update is staged.
+                    if Path(self.path).resolve(strict=True) != target:
+                        continue
+                    with open(self.path, "rb") as current:
+                        current_stat = os.fstat(current.fileno())
+                        if (
+                            not os.path.samestat(original_stat, current_stat)
+                            or current_stat.st_mode != original_stat.st_mode
+                            or current.read() != original_bytes
+                        ):
+                            continue
+                    latest = os.stat(self.path)
+                    if not os.path.samestat(current_stat, latest) or latest.st_mtime_ns != current_stat.st_mtime_ns:
+                        continue
+                    os.replace(temporary, target)
+                    return TaskCard(self.path, self.step, self.paths, updated)
+                finally:
+                    if temporary is not None:
+                        temporary.unlink(missing_ok=True)
+        raise BlockingIOError(errno.EAGAIN, "Task card kept changing during update", self.path)
 
 
 def read_prompt_file_excerpt(path: str, max_chars: int) -> str:
     try:
-        content = read_text(path)
+        content = read_board_markdown(path)
     except Exception as exc:
         return f"(Could not read `{path}` before launch: {exc})"
     if len(content) <= max_chars:
@@ -2470,8 +2535,14 @@ def read_prompt_file_excerpt(path: str, max_chars: int) -> str:
 
 
 class PromptFactory:
-    status_regex = re.compile(r"^ORCHESTRATOR_STATUS:\s*(BLOCKED|DONE)\s*$", re.I | re.M)
-    summary_regex = re.compile(r"^ORCHESTRATOR_SUMMARY:\s*(.+?)\s*$", re.I | re.M)
+    status_regex = re.compile(r"ORCHESTRATOR_STATUS:[ \t]*(BLOCKED|DONE)[ \t]*", re.I)
+    summary_regex = re.compile(r"ORCHESTRATOR_SUMMARY:[ \t]*([^\r\n]*)", re.I)
+    final_block = re.compile(
+        rf"^{status_regex.pattern}"
+        rf"(?:\r?\n(?:[ \t]*\r?\n)*{summary_regex.pattern})?"
+        r"(?:\r?\n```)?\Z",
+        re.I | re.M,
+    )
 
     @staticmethod
     def build(
@@ -2546,22 +2617,13 @@ The final status block must be present exactly once.
 
     @staticmethod
     def parse_status(message: str) -> AgentOutcome:
-        if not message.strip():
-            return AgentOutcome.UNKNOWN
-        match = PromptFactory.status_regex.search(message)
-        if not match:
-            return AgentOutcome.UNKNOWN
-        value = match.group(1).upper()
-        if value == "BLOCKED":
-            return AgentOutcome.BLOCKED
-        if value == "DONE":
-            return AgentOutcome.DONE
-        return AgentOutcome.UNKNOWN
+        match = PromptFactory.final_block.search(message.rstrip())
+        return AgentOutcome(match[1].lower()) if match else AgentOutcome.UNKNOWN
 
     @staticmethod
     def parse_summary(message: str) -> str:
-        match = PromptFactory.summary_regex.search(message)
-        return match.group(1).strip() if match else ""
+        match = PromptFactory.final_block.search(message.rstrip())
+        return match[2].strip() if match and match[2] else ""
 
 
 class GitCli:
@@ -2570,7 +2632,7 @@ class GitCli:
         repo_url: str,
         destination: str,
         log: LogSink,
-        stop_event: threading.Event | None = None,
+        stop_event: RunnerShutdown | None = None,
     ) -> None:
         os.makedirs(os.path.dirname(destination), exist_ok=True)
         GitCli._run(["clone", repo_url, destination], log, stop_event=stop_event)
@@ -2579,7 +2641,7 @@ class GitCli:
     def refresh(
         repo_path: str,
         log: LogSink,
-        stop_event: threading.Event | None = None,
+        stop_event: RunnerShutdown | None = None,
     ) -> None:
         if not os.path.isdir(os.path.join(repo_path, ".git")):
             return
@@ -2603,7 +2665,7 @@ class GitCli:
         arguments: list[str],
         log: LogSink,
         tolerate_failure: bool = False,
-        stop_event: threading.Event | None = None,
+        stop_event: RunnerShutdown | None = None,
     ) -> None:
         if stop_event is not None and stop_event.is_set():
             raise ShutdownRequested("shutdown requested before git command")
@@ -2617,6 +2679,8 @@ class GitCli:
         process = subprocess.Popen(
             command,
             env=git_env,
+            start_new_session=not IS_WINDOWS,
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if IS_WINDOWS else 0,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
@@ -2625,7 +2689,7 @@ class GitCli:
         deadline = time.monotonic() + GIT_COMMAND_TIMEOUT_SECONDS
         while process.poll() is None:
             if stop_event is not None and stop_event.is_set():
-                terminate_process_tree(process.pid)
+                terminate_process_tree(process.pid, force=False)
                 GitCli._wait_after_terminate(process)
                 GitCli._join_output_drains(stdout_drain, stderr_drain)
                 log.info(
@@ -2633,7 +2697,7 @@ class GitCli:
                 )
                 raise ShutdownRequested("shutdown requested during git command")
             if time.monotonic() >= deadline:
-                terminate_process_tree(process.pid)
+                terminate_process_tree(process.pid, force=False)
                 GitCli._wait_after_terminate(process)
                 GitCli._join_output_drains(stdout_drain, stderr_drain)
                 if not tolerate_failure:
@@ -3025,68 +3089,11 @@ class DeepCodeSessions:
         return path if os.path.isfile(path) else None
 
     @staticmethod
-    def final_assistant_message(workdir: str, session_id: str | None) -> str:
-        text = DeepCodeSessions.final_assistant_record_message(workdir, session_id)
-        if text:
-            return text
-
+    def index_entry(workdir: str, session_id: str) -> dict[str, object] | None:
         for entry in reversed(DeepCodeSessions._read_index(workdir)):
-            if DeepCodeSessions._session_id_for_entry(entry) != session_id:
-                continue
-            reply = entry.get("assistantReply")
-            if isinstance(reply, str) and reply.strip():
-                return reply.strip()
-        return ""
-
-    @staticmethod
-    def final_assistant_record_message(workdir: str, session_id: str | None) -> str:
-        session_file = DeepCodeSessions.session_file(workdir, session_id)
-        if not session_file:
-            return ""
-        try:
-            with open(session_file, "r", encoding=ENCODING, errors="replace") as handle:
-                lines = [line for line in handle if line.strip()]
-            for line in reversed(lines):
-                try:
-                    entry = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                text = extract_deepcode_message_text(entry)
-                if text:
-                    return text
-        except OSError:
-            return ""
-        return ""
-
-    @staticmethod
-    def pending_user_questions(workdir: str, session_id: str | None) -> list[str]:
-        session_file = DeepCodeSessions.session_file(workdir, session_id)
-        if not session_file:
-            return []
-        try:
-            with open(session_file, "r", encoding=ENCODING, errors="replace") as handle:
-                lines = [line for line in handle if line.strip()]
-            for line in reversed(lines):
-                try:
-                    entry = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                questions = extract_deepcode_user_questions(entry)
-                if questions:
-                    return questions
-        except OSError:
-            return []
-        return []
-
-    @staticmethod
-    def session_status(workdir: str, session_id: str | None) -> str:
-        if not session_id:
-            return ""
-        for entry in reversed(DeepCodeSessions._read_index(workdir)):
-            if DeepCodeSessions._session_id_for_entry(entry) != session_id:
-                continue
-            return str(entry.get("status") or "").strip().lower()
-        return ""
+            if DeepCodeSessions._session_id_for_entry(entry) == session_id:
+                return entry
+        return None
 
     @staticmethod
     def _session_id_for_entry(entry: dict[str, object]) -> str | None:
@@ -3114,50 +3121,93 @@ class DeepCodeSessions:
         return [entry for entry in entries if isinstance(entry, dict)]
 
 
+class DeepCodeTurn:
+    """Follow records appended by one PTY run and index changes since launch."""
+
+    def __init__(self, workdir: str, session_id: str, *, resumed: bool) -> None:
+        if not is_deepcode_session_id(session_id):
+            raise ValueError(f"Invalid Deep Code session id: {session_id}")
+        self.workdir = workdir
+        self.session_id = session_id
+        self.path = Path(DeepCodeSessions.project_dir(workdir), f"{session_id}.jsonl")
+        self.offset = 0
+        self.record_reply = ""
+        self.index_reply = ""
+        self.questions: list[str] = []
+        self.status = ""
+        entry = DeepCodeSessions.index_entry(workdir, session_id) if resumed else {}
+        # If the resume index is briefly unavailable, the first readable entry is the baseline.
+        self._last_status = None if entry is None else str(entry.get("status") or "").strip().lower()
+        self._baseline_reply = None if entry is None else str(entry.get("assistantReply") or "").strip()
+        if resumed:
+            try:
+                self.offset = self.path.stat().st_size
+            except FileNotFoundError:
+                pass
+
+    def poll(self) -> None:
+        self._read_new_records()
+        entry = DeepCodeSessions.index_entry(self.workdir, self.session_id)
+        if entry is None:
+            return
+        status = str(entry.get("status") or "").strip().lower()
+        reply = entry.get("assistantReply")
+        reply = reply.strip() if isinstance(reply, str) else ""
+        if self._baseline_reply is None:
+            self._baseline_reply = reply
+        self.index_reply = reply if reply != self._baseline_reply else ""
+        if (self._last_status is not None and status != self._last_status) or (
+            status == "waiting_for_user" and self.questions
+        ):
+            self.status = status
+        self._last_status = status
+
+    def _read_new_records(self) -> None:
+        try:
+            with self.path.open("rb") as handle:
+                # If the transcript shrinks, skip the replacement snapshot to avoid replaying history.
+                self.offset = min(self.offset, os.fstat(handle.fileno()).st_size)
+                handle.seek(self.offset)
+                for raw in handle:
+                    try:
+                        entry = json.loads(raw)
+                    except (ValueError, UnicodeDecodeError):
+                        if not raw.endswith(b"\n"):
+                            break  # Retry a partially written JSON record on the next poll.
+                    else:
+                        self.record_reply = extract_deepcode_message_text(entry) or self.record_reply
+                        self.questions = extract_deepcode_user_questions(entry) or self.questions
+                    self.offset += len(raw)
+        except OSError:
+            return
+
+
 class OpencodeSessions:
-    @staticmethod
-    def session_ids_for_workdir(executable: str, workdir: str) -> set[str]:
+    def __init__(self, executable: str, shutdown: RunnerShutdown) -> None:
+        self.executable = executable
+        self.shutdown = shutdown
+
+    def session_ids_for_workdir(self, workdir: str) -> set[str]:
         normalized_workdir = normalize_path(workdir)
         return {
             session_id
-            for session_id in (
-                OpencodeSessions._session_id_for_entry(entry, normalized_workdir)
-                for entry in OpencodeSessions._list_sessions(executable)
-            )
-            if session_id
+            for entry in self._list_sessions()
+            if (session_id := self._session_id_for_entry(entry, normalized_workdir))
         }
 
-    @staticmethod
-    def find_new_session_id_for_workdir(
-        executable: str, workdir: str, existing_session_ids: set[str]
-    ) -> str | None:
+    def find_new_session_id_for_workdir(self, workdir: str, existing_session_ids: set[str]) -> str | None:
         normalized_workdir = normalize_path(workdir)
-        for entry in reversed(OpencodeSessions._list_sessions(executable)):
-            session_id = OpencodeSessions._session_id_for_entry(entry, normalized_workdir)
+        for entry in reversed(self._list_sessions()):
+            session_id = self._session_id_for_entry(entry, normalized_workdir)
             if session_id and session_id not in existing_session_ids:
                 return session_id
         return None
 
-    @staticmethod
-    def session_directory(executable: str, session_id: str | None) -> str | None:
-        if not is_opencode_session_id(session_id):
-            return None
-        for entry in reversed(OpencodeSessions._list_sessions(executable)):
-            if str(entry.get("id") or "").strip() != session_id:
-                continue
-            directory = entry.get("directory")
-            if isinstance(directory, str) and directory.strip():
-                return directory.strip()
-        return None
-
-    @staticmethod
-    def final_assistant_message(executable: str, session_id: str | None) -> str:
+    def final_assistant_message(self, session_id: str | None) -> str:
         if not is_opencode_session_id(session_id):
             return ""
-        exported = OpencodeSessions._export_session(executable, session_id or "")
-        if not exported:
-            return ""
-        return extract_opencode_export_assistant_message(exported)
+        exported = self._query(["export", session_id], timeout=15)
+        return extract_opencode_export_assistant_message(exported) if isinstance(exported, dict) else ""
 
     @staticmethod
     def _session_id_for_entry(
@@ -3175,55 +3225,34 @@ class OpencodeSessions:
             return None
         return session_id.strip()
 
-    @staticmethod
-    def _list_sessions(executable: str) -> list[dict[str, object]]:
-        try:
-            result = subprocess.run(
-                [
-                    executable,
-                    "session",
-                    "list",
-                    "--format",
-                    "json",
-                    "--max-count",
-                    "200",
-                ],
-                text=True,
-                encoding=ENCODING,
-                errors="replace",
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                timeout=10,
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            return []
-        if result.returncode != 0 or not result.stdout.strip():
-            return []
-        parsed = parse_first_json_value(result.stdout)
+    def _list_sessions(self) -> list[dict[str, object]]:
+        parsed = self._query(["session", "list", "--format", "json", "--max-count", "200"], timeout=10)
         if isinstance(parsed, list):
             return [entry for entry in parsed if isinstance(entry, dict)]
-        if isinstance(parsed, dict):
-            return [parsed]
-        return []
+        return [parsed] if isinstance(parsed, dict) else []
 
-    @staticmethod
-    def _export_session(executable: str, session_id: str) -> dict[str, object] | None:
+    def _query(self, args: list[str], timeout: float) -> object:
+        deadline = time.monotonic() + timeout
         try:
-            result = subprocess.run(
-                [executable, "export", session_id],
-                text=True,
-                encoding=ENCODING,
-                errors="replace",
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                timeout=15,
-            )
-        except (OSError, subprocess.TimeoutExpired):
+            with owned_agent_process(
+                self.shutdown, [self.executable, *args], stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                encoding=ENCODING, errors="replace",
+            ) as (process, kill_tree):
+                while True:
+                    self.shutdown.check_force()
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        kill_tree()
+                        return None
+                    try:
+                        output, _ = process.communicate(timeout=min(remaining, 0.2))
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+                return parse_first_json_value(output) if not process.returncode and output.strip() else None
+        except OSError:
             return None
-        if result.returncode != 0 or not result.stdout.strip():
-            return None
-        parsed = parse_first_json_value(result.stdout)
-        return parsed if isinstance(parsed, dict) else None
 
 
 def parse_codex_mode(value: str) -> CodexMode:
@@ -3399,6 +3428,29 @@ def read_board_default_models(root_path: str) -> dict[AgentKind, ModelSpec]:
     return parse_default_model_settings(values, f"{marker_path}:defaultModels")
 
 
+def backlog_priorities(content: str) -> dict[str, int]:
+    """Read the board editor's folders.backlog.priorities block sequence."""
+    parents: list[tuple[int, str]] = []
+    ranks: dict[str, int] = {}
+    for raw_line in content.lstrip("\ufeff").splitlines():
+        line = strip_yaml_comment(raw_line).rstrip()
+        if not line:
+            continue
+        item = line.lstrip(" ")
+        indent = len(line) - len(item)
+        if item.startswith("- "):
+            if ([key for _, key in parents] == ["folders", "backlog", "priorities"]
+                    and indent >= parents[-1][0]):
+                name = unquote_yaml_scalar(item[2:].strip())
+                ranks.setdefault(os.path.normcase(os.path.normpath(name)), len(ranks))
+            continue
+        while parents and indent <= parents[-1][0]:
+            parents.pop()
+        if item.endswith(":"):
+            parents.append((indent, item[:-1]))
+    return ranks
+
+
 def parse_kanban_default_models(content: str) -> dict[str, object]:
     lines = content.splitlines()
     for index, line in enumerate(lines):
@@ -3451,7 +3503,7 @@ def strip_yaml_comment(value: str) -> str:
         if char == '"' and not in_single:
             in_double = not in_double
             continue
-        if char == "#" and not in_single and not in_double:
+        if char == "#" and not in_single and not in_double and (index == 0 or value[index - 1].isspace()):
             return value[:index]
     return value
 
@@ -3886,10 +3938,18 @@ def devin_permission_arguments(mode: CodexMode) -> list[str]:
     raise ValueError(f"Unsupported Codex mode: {mode}")
 
 
+def output_excerpt(line: str) -> str:
+    if len(line) > OUTPUT_LINE_CHARS:
+        return line[:OUTPUT_LINE_CHARS - 3] + "..."
+    return line
+
+
 def parse_codex_json_line(line: str, state: dict[str, str]) -> None:
     try:
         payload = json.loads(line)
     except json.JSONDecodeError:
+        return
+    if not isinstance(payload, dict):
         return
     event_type = str(payload.get("type", ""))
     if event_type.lower() == "thread.started":
@@ -3904,12 +3964,23 @@ def parse_codex_json_line(line: str, state: dict[str, str]) -> None:
         state["final_agent_message"] = str(item.get("text") or "")
 
 
+def record_plain_agent_line(line: str, state: dict[str, str], *, status_only: bool = False) -> None:
+    previous = state.get("final_agent_message", "")
+    if PromptFactory.summary_regex.fullmatch(line) and PromptFactory.status_regex.fullmatch(previous):
+        state["final_agent_message"] = previous + "\n" + line
+    elif line.strip() == "```" and PromptFactory.final_block.fullmatch(previous):
+        state["final_agent_message"] = previous + "\n" + line
+    elif line.strip() and (not status_only or PromptFactory.status_regex.fullmatch(line)):
+        state["final_agent_message"] = line
+
+
 def parse_claude_json_line(line: str, state: dict[str, str]) -> None:
     try:
         payload = json.loads(line)
     except json.JSONDecodeError:
-        if line.strip():
-            state["final_agent_message"] = line
+        record_plain_agent_line(line, state)
+        return
+    if not isinstance(payload, dict):
         return
 
     session_id = find_nested_string(payload, "session_id") or find_nested_string(payload, "sessionId")
@@ -3934,8 +4005,9 @@ def parse_kimi_json_line(line: str, state: dict[str, str]) -> None:
     try:
         payload = json.loads(line)
     except json.JSONDecodeError:
-        if line.strip():
-            state["final_agent_message"] = line
+        record_plain_agent_line(line, state)
+        return
+    if not isinstance(payload, dict):
         return
 
     session_id = (
@@ -3954,8 +4026,7 @@ def parse_opencode_json_line(line: str, state: dict[str, str]) -> None:
     try:
         payload = json.loads(line)
     except json.JSONDecodeError:
-        if "ORCHESTRATOR_STATUS:" in line:
-            state["final_agent_message"] = line
+        record_plain_agent_line(line, state, status_only=True)
         return
 
     session_id = (
@@ -3966,27 +4037,15 @@ def parse_opencode_json_line(line: str, state: dict[str, str]) -> None:
     if session_id and is_opencode_session_id(session_id):
         state["session_id"] = session_id
 
+    if isinstance(payload, dict) and payload.get("type") == "error" and not state.get("failure_detail"):
+        error = payload.get("error")
+        data = error.get("data") if isinstance(error, dict) else None
+        message = data.get("message") if isinstance(data, dict) else None
+        if isinstance(message, str) and message.strip():
+            state["failure_detail"] = " ".join(message.split())[:500]
     text = extract_opencode_message_text(payload)
     if text:
         state["final_agent_message"] = text
-
-
-def opencode_failure_message(result: AgentRunResult) -> str:
-    for line in result.stdout_lines:
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(event, dict) or event.get("type") != "error":
-            continue
-        error = event.get("error")
-        if not isinstance(error, dict):
-            continue
-        data = error.get("data")
-        message = data.get("message") if isinstance(data, dict) else None
-        if isinstance(message, str) and message.strip():
-            return " ".join(message.split())[:500]
-    return ""
 
 
 def parse_devin_line(line: str, state: dict[str, str]) -> None:
@@ -3999,10 +4058,7 @@ def parse_devin_line(line: str, state: dict[str, str]) -> None:
         session_id = extract_devin_session_id_from_text(stripped)
         if session_id:
             state["session_id"] = format_devin_session_id(session_id)
-        if "ORCHESTRATOR_STATUS:" in stripped:
-            state["final_agent_message"] = stripped
-        else:
-            state["final_agent_message"] = stripped
+        record_plain_agent_line(stripped, state)
         return
 
     session_id = find_devin_session_id(payload)
@@ -4010,21 +4066,6 @@ def parse_devin_line(line: str, state: dict[str, str]) -> None:
         state["session_id"] = format_devin_session_id(session_id)
     text = extract_devin_record_text(payload)
     if text:
-        state["final_agent_message"] = text
-
-
-def parse_deepcode_line(line: str, state: dict[str, str]) -> None:
-    text = strip_ansi(line).strip()
-    if not text:
-        return
-    session_match = re.search(
-        r"deepcode\s+(?:--resume|-r)\s+([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})",
-        text,
-        re.I,
-    )
-    if session_match:
-        state["session_id"] = session_match.group(1)
-    if "ORCHESTRATOR_STATUS:" in text:
         state["final_agent_message"] = text
 
 
@@ -4285,13 +4326,58 @@ def task_title(card: "TaskCard") -> str:
     return fallback[:120] if fallback else "Kanban task"
 
 
+@dataclass(frozen=True)
+class CardSection:
+    start: int
+    body_start: int
+    end: int
+
+
+class CardSections:
+    def __init__(self, content: str) -> None:
+        self.content = content
+        self.by_heading: dict[tuple[int, str], CardSection] = {}
+        self.open_fence = ""
+        pending: list[tuple[int, str, int, int]] = []
+
+        def close_sections(depth: int, end: int) -> None:
+            while pending and pending[-1][0] >= depth:
+                level, title, start, body_start = pending.pop()
+                self.by_heading.setdefault((level, title), CardSection(start, body_start, end))
+
+        offset = 0
+        for line in content.splitlines(keepends=True):
+            start = offset
+            offset += len(line)
+            text = line.rstrip("\r\n")
+            marker = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", text)
+            if marker:
+                run, suffix = marker.groups()
+                if self.open_fence:
+                    if run.startswith(self.open_fence) and not suffix.strip():
+                        self.open_fence = ""
+                elif run[0] != "`" or "`" not in suffix:
+                    self.open_fence = run
+                continue
+            if self.open_fence:
+                continue
+            header = re.fullmatch(r" {0,3}(#{1,6})[ \t]+(.*)", text)
+            if header:
+                depth = len(header[1])
+                title = re.sub(r"[ \t]+#+[ \t]*$", "", header[2]).strip()
+                # The board places these fields beside Comments using level-three headings.
+                peer_depth = 2 if depth == 3 and title in {"Changes", "Report"} else depth
+                close_sections(peer_depth, start)
+                pending.append((depth, title, start, offset))
+        close_sections(1, len(content))
+
+    def body(self, heading: str, level: int) -> str:
+        section = self.by_heading.get((level, heading))
+        return self.content[section.body_start:section.end].strip("\r\n") if section else ""
+
+
 def get_section_body(content: str, heading: str, level: int = 2) -> str:
-    marker = re.escape("#" * level)
-    match = re.search(
-        rf"(?ms)^{marker}\s+{re.escape(heading)}\s*\r?\n(?P<body>.*?)(?=^#{{1,6}}\s+|\Z)",
-        content,
-    )
-    return match.group("body").strip() if match else ""
+    return CardSections(content).body(heading, level)
 
 
 def ensure_task_template(content: str) -> str:
@@ -4307,49 +4393,52 @@ def ensure_task_template(content: str) -> str:
     return updated
 
 
+def metadata_end(content: str) -> int:
+    seen_title = False
+    boundary = re.compile(r"^ {0,3}\ufeff?(?:(#{1,6})[ \t]+\S|`{3,}|~{3,})", re.M)
+    for match in boundary.finditer(content):
+        if seen_title or match[1] != "#":
+            return match.start()
+        seen_title = True
+    return len(content)
+
+
+def find_metadata_line(content: str, key: str) -> re.Match[str] | None:
+    pattern = re.compile(rf"^{re.escape(key)}[ \t]*:[ \t]*([^\r\n]*)", re.I | re.M)
+    return pattern.search(content, 0, metadata_end(content))
+
+
 def ensure_metadata_line(content: str, key: str) -> str:
-    if re.search(rf"(?m)^{re.escape(key)}:[ \t]*.*$", content):
-        return content
-    insertion = f"{key}: \n"
-    first_heading = content.find("## ")
-    if first_heading >= 0:
-        return content[:first_heading] + insertion + content[first_heading:]
-    return insertion + content
+    return content if find_metadata_line(content, key) else set_metadata_value(content, key, "")
 
 
 def set_metadata_value(content: str, key: str, value: str) -> str:
-    if re.search(rf"(?m)^{re.escape(key)}:[ \t]*.*$", content):
-        return re.sub(
-            rf"(?m)^{re.escape(key)}:[ \t]*.*$",
-            lambda _match: f"{key}: {value}",
-            content,
-        )
-    ensured = ensure_metadata_line(content, key)
-    return ensured.replace(f"{key}: \n", f"{key}: {value}\n", 1)
+    match = find_metadata_line(content, key)
+    replacement = f"{key}: {value}".rstrip()
+    if match:
+        return content[:match.start()] + replacement + content[match.end():]
+    end = metadata_end(content)
+    header = content[:end].rstrip("\r\n")
+    separator = "\n" if header else ""
+    return header + separator + replacement + "\n\n" + content[end:]
 
 
 def ensure_section(content: str, heading: str, level: int = 2) -> str:
-    marker = re.escape("#" * level)
-    if re.search(rf"(?m)^{marker}\s+{re.escape(heading)}\s*$", content):
+    sections = CardSections(content)
+    if (level, heading) in sections.by_heading:
         return content
     suffix = "" if content.endswith("\n") else "\n"
+    if sections.open_fence:
+        suffix += sections.open_fence + "\n\n"
     return content + suffix + f"{'#' * level} {heading}\n\n"
 
 
 def set_section_body(content: str, heading: str, body: str, level: int = 2) -> str:
     content = ensure_section(content, heading, level)
-    marker = re.escape("#" * level)
-    normalized_body = body.strip()
-    replacement = (
-        f"{'#' * level} {heading}\n\n"
-        if not normalized_body
-        else f"{'#' * level} {heading}\n{normalized_body}\n\n"
-    )
-    return re.sub(
-        rf"(?ms)^{marker}\s+{re.escape(heading)}\s*\r?\n.*?(?=^#{{1,6}}\s+|\Z)",
-        lambda _match: replacement,
-        content,
-    )
+    section = CardSections(content).by_heading[(level, heading)]
+    prefix = content[:section.body_start].rstrip("\r\n") + "\n\n"
+    normalized = body.strip("\r\n")
+    return prefix + (normalized + "\n\n" if normalized else "") + content[section.end:]
 
 
 def migrate_legacy_sections(content: str) -> str:
@@ -4359,37 +4448,35 @@ def migrate_legacy_sections(content: str) -> str:
 
 
 def migrate_legacy_wip(content: str) -> str:
-    if not has_section(content, "WIP"):
+    section = CardSections(content).by_heading.get((2, "WIP"))
+    if section is None:
         return content
-    legacy_body = get_section_body(content, "WIP")
     if not has_section(content, "Comments"):
-        return re.sub(r"(?m)^##\s+WIP\s*$", "## Comments", content)
+        return content[:section.start] + "## Comments\n" + content[section.body_start:]
+    legacy_body = get_section_body(content, "WIP")
     merged_comments = merge_bodies(get_section_body(content, "Comments"), legacy_body)
     updated = set_section_body(content, "Comments", merged_comments)
     return remove_section(updated, "WIP")
 
 
 def migrate_legacy_report(content: str) -> str:
-    if not has_section(content, "Report"):
+    legacy = CardSections(content).by_heading.get((2, "Report"))
+    if legacy is None:
         return content
     if has_section(content, "Report", 3):
-        return remove_section(content, "Report")
-    return re.sub(r"(?m)^##\s+Report\s*$", "### Report", content)
+        bodies = [get_section_body(content, "Report", depth) for depth in (3, 2)]
+        merged_report = "\n\n".join(filter(None, bodies))
+        return set_section_body(remove_section(content, "Report"), "Report", merged_report, 3)
+    return content[:legacy.start] + "### Report\n" + content[legacy.body_start:]
 
 
 def has_section(content: str, heading: str, level: int = 2) -> bool:
-    marker = re.escape("#" * level)
-    return bool(re.search(rf"(?m)^{marker}\s+{re.escape(heading)}\s*$", content))
+    return (level, heading) in CardSections(content).by_heading
 
 
 def remove_section(content: str, heading: str, level: int = 2) -> str:
-    marker = re.escape("#" * level)
-    updated = re.sub(
-        rf"(?ms)^{marker}\s+{re.escape(heading)}\s*\r?\n.*?(?=^#{{1,6}}\s+|\Z)",
-        "",
-        content,
-    )
-    return updated.rstrip() + "\n"
+    section = CardSections(content).by_heading.get((level, heading))
+    return content[:section.start] + content[section.end:] if section else content
 
 
 def merge_bodies(existing: str, additional: str) -> str:
@@ -4444,7 +4531,94 @@ def write_text(path: str, content: str) -> None:
         handle.write(content)
 
 
-def terminate_process_tree(process_id: int) -> None:
+if IS_WINDOWS:
+    import _winapi
+    import ctypes
+    from ctypes import wintypes
+
+    class _ThreadEntry(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
+            ("th32ThreadID", wintypes.DWORD), ("th32OwnerProcessID", wintypes.DWORD),
+            ("tpBasePri", wintypes.LONG), ("tpDeltaPri", wintypes.LONG),
+            ("dwFlags", wintypes.DWORD),
+        ]
+
+    def _kernel_api(name, result, *args):
+        return ctypes.WINFUNCTYPE(result, *args, use_last_error=True)((name, ctypes.windll.kernel32))
+
+    _create_job = _kernel_api("CreateJobObjectW", wintypes.HANDLE, ctypes.c_void_p, wintypes.LPCWSTR)
+    _assign_job = _kernel_api("AssignProcessToJobObject", wintypes.BOOL, wintypes.HANDLE, wintypes.HANDLE)
+    _terminate_job = _kernel_api("TerminateJobObject", wintypes.BOOL, wintypes.HANDLE, wintypes.UINT)
+    _thread_snapshot = _kernel_api("CreateToolhelp32Snapshot", wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD)
+    _first_thread = _kernel_api("Thread32First", wintypes.BOOL, wintypes.HANDLE, ctypes.POINTER(_ThreadEntry))
+    _next_thread = _kernel_api("Thread32Next", wintypes.BOOL, wintypes.HANDLE, ctypes.POINTER(_ThreadEntry))
+    _open_thread = _kernel_api("OpenThread", wintypes.HANDLE, wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    _thread_pid = _kernel_api("GetProcessIdOfThread", wintypes.DWORD, wintypes.HANDLE)
+    _resume_thread = _kernel_api("ResumeThread", wintypes.DWORD, wintypes.HANDLE)
+
+
+def _resume_windows_agent(pid: int) -> None:
+    # Popen closes the primary thread handle returned by CreateProcess. The
+    # CREATE_SUSPENDED child has a single thread and cannot spawn descendants yet.
+    snapshot = _thread_snapshot(0x4, 0)  # TH32CS_SNAPTHREAD
+    if snapshot == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        entry = _ThreadEntry()
+        entry.dwSize = ctypes.sizeof(entry)
+        found = _first_thread(snapshot, ctypes.byref(entry))
+        while found:
+            if entry.th32OwnerProcessID == pid:
+                # THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION
+                thread = _open_thread(0x0002 | 0x0800, False, entry.th32ThreadID)
+                if not thread:
+                    raise ctypes.WinError(ctypes.get_last_error())
+                try:
+                    if _thread_pid(thread) != pid:
+                        raise OSError(f"Primary thread for suspended agent {pid} disappeared")
+                    if _resume_thread(thread) == 0xFFFFFFFF:
+                        raise ctypes.WinError(ctypes.get_last_error())
+                    return
+                finally:
+                    _winapi.CloseHandle(thread)
+            entry.dwSize = ctypes.sizeof(entry)
+            found = _next_thread(snapshot, ctypes.byref(entry))
+        raise OSError(f"No primary thread found for suspended agent {pid}")
+    finally:
+        _winapi.CloseHandle(snapshot)
+
+
+@contextmanager
+def windows_agent_job(process):
+    """Assign a suspended Popen child to its own job and yield a tree terminator."""
+    job = None
+    lock = threading.Lock()
+    try:
+        try:
+            job = _create_job(None, None)
+            if not job or not _assign_job(job, int(process._handle)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            _resume_windows_agent(process.pid)
+        except BaseException:
+            process.kill()
+            process.wait()
+            raise
+
+        def terminate():
+            with lock:
+                if job and not _terminate_job(job, 1):
+                    raise ctypes.WinError(ctypes.get_last_error())
+
+        yield terminate
+    finally:
+        with lock:
+            if job:
+                _winapi.CloseHandle(job)
+                job = None
+
+
+def terminate_process_tree(process_id: int, *, force: bool = True) -> None:
     if process_id <= 0:
         return
     if IS_WINDOWS:
@@ -4458,9 +4632,8 @@ def terminate_process_tree(process_id: int) -> None:
         )
         return
     try:
-        process = subprocess.Popen(["kill", "-TERM", str(process_id)])
-        process.wait(timeout=1)
-    except Exception:
+        os.killpg(process_id, signal.SIGKILL if force else signal.SIGTERM)
+    except ProcessLookupError:
         pass
 
 
@@ -4486,12 +4659,12 @@ def exclude_local_git_path(repo_path: str, pattern: str) -> None:
 def make_unique_directory_path(parent_directory: str, desired_name: str) -> str:
     os.makedirs(parent_directory, exist_ok=True)
     candidate = os.path.join(parent_directory, desired_name)
-    if not os.path.exists(candidate):
+    if not os.path.lexists(candidate):
         return candidate
     counter = 2
     while True:
         next_candidate = os.path.join(parent_directory, f"{desired_name}-{counter}")
-        if not os.path.exists(next_candidate):
+        if not os.path.lexists(next_candidate):
             return next_candidate
         counter += 1
 
@@ -4536,8 +4709,27 @@ def path_startswith(candidate: str, root: str) -> bool:
     normalized_candidate = normalize_path(candidate)
     normalized_root = normalize_path(root)
     return normalized_candidate == normalized_root or normalized_candidate.startswith(
-        normalized_root + "/"
+        normalized_root.rstrip("/") + "/"
     )
+
+
+def paths_overlap(left: str, right: str) -> bool:
+    return path_startswith(left, right) or path_startswith(right, left)
+
+
+def has_linked_git_worktrees(path: str) -> bool:
+    git_dir = os.path.join(path, ".git")
+    return os.path.isfile(git_dir) or os.path.isdir(os.path.join(git_dir, "worktrees"))
+
+
+def is_directory_link(path: str) -> bool:
+    if IS_WINDOWS and hasattr(os.path, "isjunction"):
+        return os.path.islink(path) or os.path.isjunction(path)
+    if IS_WINDOWS:
+        # realpath also resolves junctions on Python versions before isjunction().
+        expected = os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
+        return not path_equals(os.path.realpath(path), expected)
+    return os.path.islink(path)
 
 
 def workspace_move_pipe_name(board_root: str) -> str:
