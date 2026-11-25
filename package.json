@@ -2,7 +2,7 @@
   "name": "kanban-vsix",
   "displayName": "ai-kanban",
   "description": "AI-ready Kanban boards backed by folders, Markdown files, and an optional agent runner.",
-  "version": "1.0.48",
+  "version": "1.0.49",
   "license": "MIT",
   "publisher": "flcl42",
   "repository": "https://github.com/flcl42/kanban-fs",
@@ -100,6 +100,16 @@
       {
         "command": "kanban.resumeAgent",
         "title": "Connect Agent",
+        "category": "AI Kanban"
+      },
+      {
+        "command": "kanban.openAgentShell",
+        "title": "Open Agent Shell",
+        "category": "AI Kanban"
+      },
+      {
+        "command": "kanban.openExternalShell",
+        "title": "Open Path in External Terminal",
         "category": "AI Kanban"
       },
       {

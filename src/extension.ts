@@ -171,6 +171,8 @@ const execFileAsync = promisify(execFile);
 const DETAILS_REFRESH_INTERVAL_MS = 10000;
 
 const RESUME_AGENT_COMMAND = "kanban.resumeAgent";
+const OPEN_AGENT_SHELL_COMMAND = "kanban.openAgentShell";
+const OPEN_EXTERNAL_SHELL_COMMAND = "kanban.openExternalShell";
 const OPEN_PATH_COMMAND = "kanban.openPath";
 const OPEN_CODE_COMMAND = "kanban.openCode";
 const OPEN_URL_COMMAND = "kanban.openUrl";
@@ -291,6 +293,18 @@ export function activate(context: vscode.ExtensionContext) {
         agentKind?: unknown,
         repoPath?: unknown
       ) => provider.resumeAgent(String(agentId), ticketTitle, agentKind, repoPath)
+    ),
+    vscode.commands.registerCommand(
+      OPEN_AGENT_SHELL_COMMAND,
+      async (
+        agentId: string,
+        ticketTitle?: unknown,
+        agentKind?: unknown,
+        repoPath?: unknown
+      ) => provider.openAgentShell(String(agentId), ticketTitle, agentKind, repoPath)
+    ),
+    vscode.commands.registerCommand(OPEN_EXTERNAL_SHELL_COMMAND, async (targetPath: string) =>
+      provider.openExternalShellAtPath(String(targetPath))
     ),
     vscode.commands.registerCommand(OPEN_PATH_COMMAND, async (targetPath: string) =>
       provider.openPathInTerminal(String(targetPath))
@@ -1065,6 +1079,10 @@ function toTaskActionCommand(action: TaskLinkAction): vscode.Command {
   let command = OPEN_PATH_COMMAND;
   if (action.command === "resumeAgent") {
     command = RESUME_AGENT_COMMAND;
+  } else if (action.command === "openAgentShell") {
+    command = OPEN_AGENT_SHELL_COMMAND;
+  } else if (action.command === "openExternalShell") {
+    command = OPEN_EXTERNAL_SHELL_COMMAND;
   } else if (action.command === "openCode") {
     command = OPEN_CODE_COMMAND;
   } else if (action.command === "openUrl") {
@@ -1076,7 +1094,7 @@ function toTaskActionCommand(action: TaskLinkAction): vscode.Command {
     title: action.title,
     tooltip: getTaskActionTooltip(action),
     command,
-    arguments: action.command === "resumeAgent"
+    arguments: action.command === "resumeAgent" || action.command === "openAgentShell"
       ? [action.value, action.ticketTitle, action.agentKind, action.repoPath]
       : [action.value],
   };
@@ -1085,6 +1103,10 @@ function toTaskActionCommand(action: TaskLinkAction): vscode.Command {
 function getTaskActionTooltip(action: TaskLinkAction): string {
   return action.command === "resumeAgent"
     ? `Resume agent ${action.value}`
+    : action.command === "openAgentShell"
+      ? `Open agent ${action.value} in an external terminal`
+    : action.command === "openExternalShell"
+      ? `Open ${action.value} in an external terminal`
     : action.command === "openCode"
       ? `Open ${action.value} in VS Code`
       : action.command === "openUrl"
@@ -1833,6 +1855,27 @@ class KanbanEditorProvider implements vscode.CustomEditorProvider {
           message?.agentKind,
           message?.repoPath
         );
+        return;
+      }
+      if (message?.type === "openAgentShell" && message?.agentId) {
+        await this.openAgentShell(
+          String(message.agentId),
+          message?.title,
+          message?.agentKind,
+          message?.repoPath
+        );
+        return;
+      }
+      if (message?.type === "openExternalShell" && message?.path) {
+        await this.openExternalShellAtPath(String(message.path));
+        return;
+      }
+      if (message?.type === "openMenu" && Array.isArray(message?.actions)) {
+        await this.openPropertyActionsMenu(message.actions, {
+          title: message?.title,
+          agentKind: message?.agentKind,
+          repoPath: message?.repoPath,
+        });
         return;
       }
       if (message?.type === "requestGitStatus" && message?.path) {
@@ -2929,13 +2972,158 @@ class KanbanEditorProvider implements vscode.CustomEditorProvider {
     agentKind?: unknown,
     repoPath?: unknown
   ): Promise<void> {
+    const target = await this.resolveAgentResumeTarget(
+      agentId,
+      ticketTitle,
+      agentKind,
+      repoPath
+    );
+    if (!target) {
+      return;
+    }
+    const { kind, sessionId: trimmed, sessionCwd, repoCwd } = target;
+    if (kind === "kimi") {
+      await Promise.all(
+        [repoCwd, sessionCwd]
+          .filter((cwd): cwd is string => typeof cwd === "string" && cwd.trim().length > 0)
+          .map((cwd) => ensureKimiWorkspaceTrusted(cwd))
+      );
+    }
+    const terminal = vscode.window.createTerminal({
+      name: formatAgentTerminalName(ticketTitle, trimmed),
+      cwd: sessionCwd ?? undefined,
+    });
+    const executableCommand = formatTerminalExecutable(target.executable);
+    terminal.show(false);
+    if (kind === "claude") {
+      terminal.sendText(`${executableCommand} --resume ${trimmed}`, true);
+    } else if (kind === "kimi") {
+      terminal.sendText(`${executableCommand} --session ${trimmed}`, true);
+    } else if (kind === "deepseek") {
+      terminal.sendText(`${executableCommand} --resume ${trimmed}`, true);
+    } else if (kind === "opencode") {
+      terminal.sendText(`${executableCommand} --session ${trimmed} --auto`, true);
+    } else if (kind === "devin") {
+      terminal.sendText(`${executableCommand} --resume ${formatDevinCliSessionId(trimmed)}`, true);
+    } else {
+      terminal.sendText(
+        sessionCwd
+          ? `${executableCommand} resume --cd . ${trimmed}`
+          : `${executableCommand} resume ${trimmed}`,
+        true
+      );
+    }
+    await this.focusTerminal();
+  }
+
+  public async openAgentShell(
+    agentId: string,
+    ticketTitle?: unknown,
+    agentKind?: unknown,
+    repoPath?: unknown
+  ): Promise<void> {
+    const target = await this.resolveAgentResumeTarget(
+      agentId,
+      ticketTitle,
+      agentKind,
+      repoPath
+    );
+    if (!target) {
+      return;
+    }
+    await openExternalTerminal({
+      cwd: target.sessionCwd,
+      title: formatExternalShellTitle(ticketTitle, target.kind, target.sessionId),
+      command: buildAgentResumeArgs(
+        target.kind,
+        target.executable,
+        target.sessionId,
+        target.sessionCwd
+      ),
+    });
+  }
+
+  public async openExternalShellAtPath(rawPath: string): Promise<void> {
+    const cwd = await this.resolvePathDirectory(rawPath);
+    await openExternalTerminal({
+      cwd,
+      title: `Kanban Path ${cwd ? path.basename(cwd) || cwd : "Shell"}`,
+      command: [],
+    });
+  }
+
+  private async openPropertyActionsMenu(
+    actions: unknown,
+    context: { title?: unknown; agentKind?: unknown; repoPath?: unknown }
+  ): Promise<void> {
+    const items = (Array.isArray(actions) ? actions : [])
+      .map((action) => {
+        const command = String((action as { type?: unknown })?.type ?? "");
+        const label = String((action as { label?: unknown })?.label ?? "").trim();
+        const value = String((action as { value?: unknown })?.value ?? "");
+        if (
+          !value
+          || (
+            command !== "resumeAgent"
+            && command !== "openAgentShell"
+            && command !== "openExternalShell"
+            && command !== "openPath"
+            && command !== "openCode"
+            && command !== "openUrl"
+            && command !== "openLocalPath"
+          )
+        ) {
+          return null;
+        }
+        return { label: label || command, detail: value, command, value };
+      })
+      .filter((item): item is { label: string; detail: string; command: string; value: string } => item !== null);
+    if (!items.length) {
+      return;
+    }
+    const picked = await vscode.window.showQuickPick(items, {
+      title: "Open",
+      placeHolder: "Choose how to open this path",
+    });
+    if (!picked) {
+      return;
+    }
+    if (picked.command === "resumeAgent") {
+      await this.resumeAgent(picked.value, context.title, context.agentKind, context.repoPath);
+    } else if (picked.command === "openAgentShell") {
+      await this.openAgentShell(picked.value, context.title, context.agentKind, context.repoPath);
+    } else if (picked.command === "openExternalShell") {
+      await this.openExternalShellAtPath(picked.value);
+    } else if (picked.command === "openPath") {
+      await this.openPathInTerminal(picked.value);
+    } else if (picked.command === "openCode") {
+      await this.openPathInCode(picked.value);
+    } else if (picked.command === "openUrl") {
+      await this.openUrl(picked.value);
+    } else if (picked.command === "openLocalPath") {
+      await this.openLocalPath(picked.value);
+    }
+  }
+
+  private async resolveAgentResumeTarget(
+    agentId: string,
+    ticketTitle?: unknown,
+    agentKind?: unknown,
+    repoPath?: unknown
+  ): Promise<{
+    kind: string;
+    sessionId: string;
+    sessionCwd: string | null;
+    repoCwd: string | null;
+    executable: string;
+  } | null> {
     const trimmed = normalizeTaskPropertyValue(agentId);
     const explicitKind = normalizeAgentKindValue(agentKind);
     if (
       !isTaskGuidValue(trimmed) &&
       !(explicitKind === "devin" && isDevinSessionId(trimmed, true))
     ) {
-      return;
+      return null;
     }
     const repoCwd =
       typeof repoPath === "string"
@@ -2974,18 +3162,7 @@ class KanbanEditorProvider implements vscode.CustomEditorProvider {
           ? repoCwd
         : await this.readCodexSessionCwd(trimmed);
     const sessionCwd = recordedSessionCwd ?? repoCwd;
-    if (kind === "kimi") {
-      await Promise.all(
-        [repoCwd, sessionCwd]
-          .filter((cwd): cwd is string => typeof cwd === "string" && cwd.trim().length > 0)
-          .map((cwd) => ensureKimiWorkspaceTrusted(cwd))
-      );
-    }
-    const terminal = vscode.window.createTerminal({
-      name: formatAgentTerminalName(ticketTitle, trimmed),
-      cwd: sessionCwd ?? undefined,
-    });
-    const executableCommand = formatTerminalExecutable(
+    const executable =
       kind === "claude"
         ? this.getClaudeExecutableSetting()
         : kind === "kimi"
@@ -2996,28 +3173,8 @@ class KanbanEditorProvider implements vscode.CustomEditorProvider {
           ? this.getOpencodeExecutableSetting()
         : kind === "devin"
           ? this.getDevinExecutableSetting()
-        : this.getCodexExecutableSetting()
-    );
-    terminal.show(false);
-    if (kind === "claude") {
-      terminal.sendText(`${executableCommand} --resume ${trimmed}`, true);
-    } else if (kind === "kimi") {
-      terminal.sendText(`${executableCommand} --session ${trimmed}`, true);
-    } else if (kind === "deepseek") {
-      terminal.sendText(`${executableCommand} --resume ${trimmed}`, true);
-    } else if (kind === "opencode") {
-      terminal.sendText(`${executableCommand} --session ${trimmed} --auto`, true);
-    } else if (kind === "devin") {
-      terminal.sendText(`${executableCommand} --resume ${formatDevinCliSessionId(trimmed)}`, true);
-    } else {
-      terminal.sendText(
-        sessionCwd
-          ? `${executableCommand} resume --cd . ${trimmed}`
-          : `${executableCommand} resume ${trimmed}`,
-        true
-      );
-    }
-    await this.focusTerminal();
+        : this.getCodexExecutableSetting();
+    return { kind, sessionId: trimmed, sessionCwd, repoCwd, executable };
   }
 
   public async openPathInTerminal(rawPath: string): Promise<void> {
@@ -6321,6 +6478,8 @@ class KanbanEditorProvider implements vscode.CustomEditorProvider {
           }
           if (
             type !== "resumeAgent" &&
+            type !== "openAgentShell" &&
+            type !== "openExternalShell" &&
             type !== "openPath" &&
             type !== "openCode" &&
             type !== "openUrl" &&
@@ -6347,7 +6506,17 @@ class KanbanEditorProvider implements vscode.CustomEditorProvider {
       const visibleProperties = getVisibleProperties(properties);
       if (!visibleProperties.length) return "";
       const rows = visibleProperties.map((property) => {
-        const actionHtml = getPropertyActions(property)
+        const allowedActions = getPropertyActions(property);
+        if (allowedActions.length > 2) {
+          return \`
+          <div class="property-row">
+            <div class="property-label">\${escapeHtml(property.label)}:</div>
+            <div class="property-value">\${escapeHtml(property.value)}</div>
+            <div class="property-actions"><button class="property-action" type="button" data-action-type="openMenu" data-property-key="\${escapeHtml(property.key)}">Open</button></div>
+          </div>
+        \`;
+        }
+        const actionHtml = allowedActions
           .map((action) => \`<button class="property-action" type="button" data-action-type="\${escapeHtml(action.type)}" data-action-value="\${escapeHtml(action.value)}">\${escapeHtml(action.label)}</button>\`)
           .join("");
         const actionsHtml = actionHtml ? \`<div class="property-actions">\${actionHtml}</div>\` : "";
@@ -7896,7 +8065,30 @@ class KanbanEditorProvider implements vscode.CustomEditorProvider {
         actionButton.remove();
         return;
       }
-      if (!actionType || !actionValue) {
+      if (!actionType) {
+        return;
+      }
+      if (actionType === "openMenu") {
+        const propertyKey = actionButton.getAttribute("data-property-key");
+        const menuProperty = (selectedCard?.properties || [])
+          .find((candidate) => String(candidate?.key) === String(propertyKey));
+        const menuActions = getPropertyActions(menuProperty || {})
+          .map((menuAction) => ({
+            type: menuAction.type,
+            label: menuAction.label,
+            value: menuAction.value,
+          }));
+        vscode.postMessage({
+          type: actionType,
+          propertyKey: propertyKey || "",
+          actions: menuActions,
+          title: selectedCard?.title || "",
+          agentKind: getAgentKind(selectedCard),
+          repoPath: getRepoPath(selectedCard),
+        });
+        return;
+      }
+      if (!actionValue) {
         return;
       }
       if (actionType === "resumeAgent") {
@@ -7907,6 +8099,20 @@ class KanbanEditorProvider implements vscode.CustomEditorProvider {
           agentKind: getAgentKind(selectedCard),
           repoPath: getRepoPath(selectedCard),
         });
+        return;
+      }
+      if (actionType === "openAgentShell") {
+        vscode.postMessage({
+          type: actionType,
+          agentId: actionValue,
+          title: selectedCard?.title || "",
+          agentKind: getAgentKind(selectedCard),
+          repoPath: getRepoPath(selectedCard),
+        });
+        return;
+      }
+      if (actionType === "openExternalShell") {
+        vscode.postMessage({ type: actionType, path: actionValue });
         return;
       }
       if (actionType === "openPath") {
@@ -8978,6 +9184,217 @@ function formatAgentTerminalName(
   return `Kanban: ${trimmedTitle}`;
 }
 
+function formatExternalShellTitle(
+  ticketTitle: unknown,
+  kind: string,
+  sessionId: string
+): string {
+  const kindLabel = kind.trim()
+    ? kind.trim().charAt(0).toUpperCase() + kind.trim().slice(1)
+    : "Agent";
+  const title = String(ticketTitle ?? "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!title) {
+    return `Kanban ${kindLabel} ${sessionId.slice(0, 8)}`;
+  }
+  const maxTitleLength = 48;
+  const trimmedTitle =
+    title.length > maxTitleLength
+      ? `${title.slice(0, maxTitleLength - 1).trimEnd()}…`
+      : title;
+  return `Kanban ${kindLabel}: ${trimmedTitle}`;
+}
+
+function buildAgentResumeArgs(
+  kind: string,
+  executable: string,
+  sessionId: string,
+  sessionCwd: string | null
+): string[] {
+  const trimmedExecutable = executable.trim() || DEFAULT_CODEX_EXECUTABLE;
+  if (kind === "claude") {
+    return [trimmedExecutable, "--resume", sessionId];
+  }
+  if (kind === "kimi") {
+    return [trimmedExecutable, "--session", sessionId];
+  }
+  if (kind === "deepseek") {
+    return [trimmedExecutable, "--resume", sessionId];
+  }
+  if (kind === "opencode") {
+    return [trimmedExecutable, "--session", sessionId, "--auto"];
+  }
+  if (kind === "devin") {
+    return [trimmedExecutable, "--resume", formatDevinCliSessionId(sessionId)];
+  }
+  return sessionCwd
+    ? [trimmedExecutable, "resume", "--cd", ".", sessionId]
+    : [trimmedExecutable, "resume", sessionId];
+}
+
+type ExternalTerminalRequest = {
+  cwd?: string | null;
+  title: string;
+  command: string[];
+};
+
+async function openExternalTerminal(request: ExternalTerminalRequest): Promise<void> {
+  const workingDirectory =
+    typeof request.cwd === "string" && request.cwd.trim() ? request.cwd : null;
+  const command = Array.isArray(request.command) ? request.command : [];
+  const title = String(request.title ?? "").replace(/[\r\n]+/g, " ").trim() || "Kanban Agent";
+  try {
+    if (process.platform === "win32") {
+      await openExternalTerminalWindows(workingDirectory, title, command);
+    } else if (process.platform === "darwin") {
+      await openExternalTerminalMacOS(workingDirectory, command);
+    } else {
+      await openExternalTerminalLinux(workingDirectory, command);
+    }
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    await vscode.window.showErrorMessage(
+      `Kanban could not open an external terminal: ${detail}`
+    );
+  }
+}
+
+async function openExternalTerminalWindows(
+  cwd: string | null,
+  title: string,
+  command: string[]
+): Promise<void> {
+  const powerShellCommand = command.length
+    ? formatTerminalCommand(
+      command[0] ?? DEFAULT_CODEX_EXECUTABLE,
+      command.slice(1)
+    )
+    : null;
+  const windowTitle = title.replace(/["\r\n]+/g, " ").trim() || "Kanban Agent";
+  const wtArgs = [
+    "--window",
+    "0",
+    "new-tab",
+    "--title",
+    windowTitle,
+    ...(cwd ? ["-d", cwd] : []),
+    "powershell",
+    "-NoExit",
+    ...(powerShellCommand ? ["-Command", powerShellCommand] : []),
+  ];
+  if (await spawnDetached("wt.exe", wtArgs, cwd)) {
+    return;
+  }
+  const startArgs = [
+    "/c",
+    "start",
+    `"${windowTitle}"`,
+    ...(cwd ? ["/D", cwd] : []),
+    "powershell",
+    "-NoExit",
+    ...(powerShellCommand ? ["-Command", powerShellCommand] : []),
+  ];
+  if (await spawnDetached("cmd.exe", startArgs, cwd)) {
+    return;
+  }
+  throw new Error("neither Windows Terminal (wt.exe) nor cmd.exe is available");
+}
+
+async function openExternalTerminalMacOS(
+  cwd: string | null,
+  command: string[]
+): Promise<void> {
+  const shellCommand = buildPosixShellCommand(cwd, command);
+  const appleScript = `tell application "Terminal" to do script "${shellCommand
+    .replace(/\\/g, "\\\\")
+    .replace(/"/g, '\\"')}"`;
+  await execFileAsync("osascript", ["-e", appleScript]);
+}
+
+async function openExternalTerminalLinux(
+  cwd: string | null,
+  command: string[]
+): Promise<void> {
+  const shellCommand = buildPosixShellCommand(cwd, command);
+  const shellArgs = ["bash", "-c", shellCommand];
+  const candidates: Array<{ executable: string; args: string[] }> = [
+    { executable: "gnome-terminal", args: ["--tab", "--", ...shellArgs] },
+    { executable: "mate-terminal", args: ["--tab", "--", ...shellArgs] },
+    { executable: "konsole", args: ["--new-tab", "-e", ...shellArgs] },
+    { executable: "xfce4-terminal", args: ["--tab", "-x", ...shellArgs] },
+    { executable: "xterm", args: ["-e", ...shellArgs] },
+    { executable: "x-terminal-emulator", args: ["-e", ...shellArgs] },
+  ];
+  const available = await findAvailableExecutable(
+    candidates.map((candidate) => candidate.executable)
+  );
+  if (!available) {
+    throw new Error(
+      "no supported terminal emulator found (tried gnome-terminal, mate-terminal, konsole, xfce4-terminal, xterm)"
+    );
+  }
+  const selected = candidates.find((candidate) => candidate.executable === available);
+  if (!selected || !(await spawnDetached(selected.executable, selected.args, cwd))) {
+    throw new Error(`${available} is installed but Kanban could not launch it`);
+  }
+}
+
+function buildPosixShellCommand(cwd: string | null, command: string[]): string {
+  const invocation = command.map((part) => escapeShSingleQuotedString(part)).join(" ").trim();
+  return [
+    ...(cwd ? [`cd ${escapeShSingleQuotedString(cwd)}`] : []),
+    ...(invocation ? [invocation] : []),
+    "exec bash",
+  ].join("; ");
+}
+
+async function findAvailableExecutable(executables: string[]): Promise<string | null> {
+  for (const executable of executables) {
+    try {
+      await execFileAsync("sh", ["-c", `command -v ${executable}`]);
+      return executable;
+    } catch {
+      // Try the next candidate.
+    }
+  }
+  return null;
+}
+
+function spawnDetached(
+  command: string,
+  args: readonly string[],
+  cwd?: string | null
+): Promise<boolean> {
+  return new Promise((resolve) => {
+    let settled = false;
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(command, [...args], {
+        detached: true,
+        stdio: "ignore",
+        ...(cwd ? { cwd } : {}),
+      });
+    } catch {
+      resolve(false);
+      return;
+    }
+    child.once("error", () => {
+      if (!settled) {
+        settled = true;
+        resolve(false);
+      }
+    });
+    child.once("spawn", () => {
+      if (!settled) {
+        settled = true;
+        child.unref();
+        resolve(true);
+      }
+    });
+  });
+}
+
 function formatRunnerTerminalName(runnerRoot: string): string {
   const folderName = path.basename(runnerRoot.trim()) || runnerRoot.trim();
   return folderName ? `Kanban Runner: ${folderName}` : "Kanban Runner";
@@ -9020,6 +9437,10 @@ function normalizeContentForEol(
 
 function escapePowerShellSingleQuotedString(value: string): string {
   return value.replace(/'/g, "''");
+}
+
+function escapeShSingleQuotedString(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
 function getNonce(): string {

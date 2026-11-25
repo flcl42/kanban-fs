@@ -1451,6 +1451,18 @@ windowListeners.message({
                     title: "Connect",
                     value: "ses_fd76fc5e6ffeQJ9GZMIaR6Hq5e",
                   },
+                  actions: [
+                    {
+                      command: "resumeAgent",
+                      title: "Connect",
+                      value: "ses_fd76fc5e6ffeQJ9GZMIaR6Hq5e",
+                    },
+                    {
+                      command: "openAgentShell",
+                      title: "Shell",
+                      value: "ses_fd76fc5e6ffeQJ9GZMIaR6Hq5e",
+                    },
+                  ],
                 },
                 {
                   key: "Agent Kind",
@@ -1472,6 +1484,7 @@ windowListeners.message({
                   actions: [
                     { command: "openPath", title: "Terminal", value: "C:\\work\\demo" },
                     { command: "openCode", title: "Code", value: "C:\\work\\demo" },
+                    { command: "openExternalShell", title: "Shell", value: "C:\\work\\demo" },
                   ],
                 },
                 {
@@ -1978,13 +1991,28 @@ assert.match(
 );
 assert.match(
   detailsEl.innerHTML,
+  /data-action-type="openAgentShell"[^>]+data-action-value="ses_fd76fc5e6ffeQJ9GZMIaR6Hq5e"/,
+  "details should render a Shell action for external agent terminals"
+);
+assert.match(
+  detailsEl.innerHTML,
+  />Shell<\/button>/,
+  "details should label external-terminal agent actions as Shell"
+);
+assert.match(
+  detailsEl.innerHTML,
   />Terminal<\/button>/,
   "details should label terminal-opening path actions as Terminal"
 );
 assert.match(
   detailsEl.innerHTML,
+  /data-action-type="openMenu"[^>]+data-property-key="Repo"/,
+  "details should render a single Open menu action for crowded Repo properties"
+);
+assert.doesNotMatch(
+  detailsEl.innerHTML,
   /data-action-type="openCode"/,
-  "details should render a code action when a path property exposes one"
+  "crowded Repo properties should move Code into the Open menu instead of a button"
 );
 assert.match(
   detailsEl.innerHTML,
@@ -2029,6 +2057,49 @@ detailsEl.listeners.click({
 
 assert.equal(messages.at(-1)?.type, "resumeAgent");
 assert.equal(messages.at(-1)?.agentId, "ses_fd76fc5e6ffeQJ9GZMIaR6Hq5e");
+assert.equal(messages.at(-1)?.title, "Ship it");
+assert.equal(messages.at(-1)?.agentKind, "opencode");
+assert.equal(messages.at(-1)?.repoPath, "C:\\work\\demo");
+
+const shellButton = new FakeElement("button");
+shellButton.setAttribute("data-action-type", "openAgentShell");
+shellButton.setAttribute("data-action-value", "ses_fd76fc5e6ffeQJ9GZMIaR6Hq5e");
+shellButton.closest = () => shellButton;
+
+detailsEl.listeners.click({
+  target: shellButton,
+  preventDefault() {},
+  stopPropagation() {},
+});
+
+assert.equal(messages.at(-1)?.type, "openAgentShell");
+assert.equal(messages.at(-1)?.agentId, "ses_fd76fc5e6ffeQJ9GZMIaR6Hq5e");
+assert.equal(messages.at(-1)?.title, "Ship it");
+assert.equal(messages.at(-1)?.agentKind, "opencode");
+assert.equal(messages.at(-1)?.repoPath, "C:\\work\\demo");
+
+const menuButton = new FakeElement("button");
+menuButton.setAttribute("data-action-type", "openMenu");
+menuButton.setAttribute("data-property-key", "Repo");
+menuButton.closest = () => menuButton;
+
+detailsEl.listeners.click({
+  target: menuButton,
+  preventDefault() {},
+  stopPropagation() {},
+});
+
+assert.equal(messages.at(-1)?.type, "openMenu");
+assert.equal(messages.at(-1)?.propertyKey, "Repo");
+assert.equal(
+  JSON.stringify(messages.at(-1)?.actions),
+  JSON.stringify([
+    { type: "openPath", label: "Terminal", value: "C:\\work\\demo" },
+    { type: "openCode", label: "Code", value: "C:\\work\\demo" },
+    { type: "openExternalShell", label: "Shell", value: "C:\\work\\demo" },
+  ]),
+  "the Open menu should carry every Repo action to the host"
+);
 assert.equal(messages.at(-1)?.title, "Ship it");
 assert.equal(messages.at(-1)?.agentKind, "opencode");
 assert.equal(messages.at(-1)?.repoPath, "C:\\work\\demo");

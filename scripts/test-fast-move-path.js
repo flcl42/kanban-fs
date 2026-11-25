@@ -116,6 +116,46 @@ assert.match(
 );
 assert.match(
   source,
+  /provider\.openAgentShell\(String\(agentId\), ticketTitle, agentKind, repoPath\)/,
+  "Shell CodeLens commands should pass task context into external agent shells"
+);
+assert.match(
+  source,
+  /command === "openAgentShell"[\s\S]*action\.ticketTitle[\s\S]*action\.agentKind[\s\S]*action\.repoPath/,
+  "Shell CodeLens actions should carry title, agent kind, and repo path"
+);
+assert.match(
+  source,
+  /openExternalShell/,
+  "extension should open external OS terminals for agent Shell actions"
+);
+assert.match(
+  source,
+  /provider\.openExternalShellAtPath\(String\(targetPath\)\)/,
+  "Shell path commands should open an external terminal at the target path"
+);
+assert.match(
+  source,
+  /message\?\.type === "openMenu"[\s\S]*openPropertyActionsMenu/,
+  "the Open menu button should post its property actions to the host"
+);
+assert.match(
+  source,
+  /showQuickPick/,
+  "the Open menu should let the user pick how to open the path"
+);
+assert.match(
+  source,
+  /"--window",\s*"0",\s*"new-tab"/,
+  "external shells should open as a new tab in the existing Windows Terminal window"
+);
+assert.match(
+  source,
+  /"--tab"/,
+  "external shells should prefer a new tab in existing Linux terminals"
+);
+assert.match(
+  source,
   /detectAgentKindFromSessions\(trimmed, repoCwd\)/,
   "agent resume should use repo-aware session detection before id fallback"
 );

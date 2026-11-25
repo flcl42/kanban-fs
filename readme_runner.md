@@ -101,7 +101,7 @@ Requirements:
 
 Auto mode prefers Claude Code when `claude` is available, then falls back to Codex when `codex` is available, then falls back to opencode when `opencode` is available, then falls back to Kimi when `kimi` is available, then falls back to Deep Code when `deepcode` is available.
 
-The VS Code board details pane can display recent output for Claude, Codex, opencode, Kimi, and DeepSeek sessions. Connect-agent terminals use `claude --resume <session>` for Claude cards, `codex resume <session>` for Codex cards, `opencode --session <session> --auto` for opencode cards, `kimi --session <session>` for Kimi cards, and `deepcode --resume <session>` for DeepSeek cards.
+The VS Code board details pane can display recent output for Claude, Codex, opencode, Kimi, and DeepSeek sessions. Connect-agent terminals use `claude --resume <session>` for Claude cards, `codex resume <session>` for Codex cards, `opencode --session <session> --auto` for opencode cards, `kimi --session <session>` for Kimi cards, and `deepcode --resume <session>` for DeepSeek cards. The `Shell` action resumes the same session in an external terminal (Windows Terminal on Windows, Terminal.app on macOS, or the system terminal on Linux) instead of the integrated one, opening as a new tab when the terminal already has a window open.
 
 ```powershell
 python runner.py --root D:\board

@@ -5,11 +5,13 @@ export type { TaskProperty as ParsedTaskPropertyLine } from "./task-metadata";
 
 export type TaskLinkCommand =
   | "resumeAgent"
+  | "openAgentShell"
+  | "openExternalShell"
   | "openPath"
   | "openCode"
   | "openUrl"
   | "openLocalPath";
-export type TaskLinkTitle = "Connect" | "Terminal" | "Open" | "Code";
+export type TaskLinkTitle = "Connect" | "Shell" | "Terminal" | "Open" | "Code";
 
 export type TaskLinkAction = {
   line: number;
@@ -45,7 +47,7 @@ export function findTaskLinkActions(content: string): TaskLinkAction[] {
           line: property.line,
           key: property.key,
           label: property.label,
-          ...(action.command === "resumeAgent" ? taskContext : {}),
+          ...(action.command === "resumeAgent" || action.command === "openAgentShell" ? taskContext : {}),
           ...action,
         })
       );
@@ -118,6 +120,11 @@ export function getTaskPropertyActions(
         title: "Connect",
         value: normalizedValue,
       },
+      {
+        command: "openAgentShell",
+        title: "Shell",
+        value: normalizedValue,
+      },
     ];
   }
   if (
@@ -135,6 +142,11 @@ export function getTaskPropertyActions(
       {
         command: "openCode",
         title: "Code",
+        value: normalizedValue,
+      },
+      {
+        command: "openExternalShell",
+        title: "Shell",
         value: normalizedValue,
       },
     ];

@@ -19,7 +19,7 @@ Body starts here.
 
 const actions = findTaskLinkActions(task);
 
-assert.equal(actions.length, 4, "expected four task link actions");
+assert.equal(actions.length, 6, "expected six task link actions");
 assert.deepEqual(
   actions.map((action) => ({
     line: action.line,
@@ -35,6 +35,12 @@ assert.deepEqual(
       value: "019d00bc-adea-7442-8438-25433de1aa9b",
     },
     {
+      line: 2,
+      title: "Shell",
+      command: "openAgentShell",
+      value: "019d00bc-adea-7442-8438-25433de1aa9b",
+    },
+    {
       line: 3,
       title: "Terminal",
       command: "openPath",
@@ -44,6 +50,12 @@ assert.deepEqual(
       line: 3,
       title: "Code",
       command: "openCode",
+      value: "C:\\work\\demo",
+    },
+    {
+      line: 3,
+      title: "Shell",
+      command: "openExternalShell",
       value: "C:\\work\\demo",
     },
     {
@@ -94,6 +106,11 @@ assert.deepEqual(getTaskPropertyActions("Repo", "C:\\work\\demo"), [
     title: "Code",
     value: "C:\\work\\demo",
   },
+  {
+    command: "openExternalShell",
+    title: "Shell",
+    value: "C:\\work\\demo",
+  },
 ]);
 assert.deepEqual(getTaskPropertyAction("Link", "https://example.com/task"), {
   command: "openUrl",
@@ -124,6 +141,11 @@ assert.deepEqual(getTaskPropertyActions("Agent", "clumsy-sesame", { agentKind: "
   {
     command: "resumeAgent",
     title: "Connect",
+    value: "clumsy-sesame",
+  },
+  {
+    command: "openAgentShell",
+    title: "Shell",
     value: "clumsy-sesame",
   },
 ]);
@@ -185,6 +207,11 @@ assert.deepEqual(
       value: "019d0095-6102-7fe2-9fc8-5db0155692e9",
     },
     {
+      line: 2,
+      command: "openAgentShell",
+      value: "019d0095-6102-7fe2-9fc8-5db0155692e9",
+    },
+    {
       line: 3,
       command: "openPath",
       value: "C:\\work\\demo",
@@ -192,6 +219,11 @@ assert.deepEqual(
     {
       line: 3,
       command: "openCode",
+      value: "C:\\work\\demo",
+    },
+    {
+      line: 3,
+      command: "openExternalShell",
       value: "C:\\work\\demo",
     },
   ]
@@ -271,6 +303,23 @@ const opencodeConnect = opencodeActions.find(
 );
 assert.ok(opencodeConnect, "opencode task should expose a Connect action");
 assert.equal(opencodeConnect.agentKind, "opencode");
+const opencodeShell = opencodeActions.find(
+  (action) => action.command === "openAgentShell"
+);
+assert.ok(opencodeShell, "opencode task should expose a Shell action for external terminals");
+assert.equal(opencodeShell.title, "Shell");
+assert.equal(opencodeShell.value, "ses_fd76fc5e6ffeQJ9GZMIaR6Hq5e");
+assert.equal(opencodeShell.agentKind, "opencode");
+assert.equal(opencodeShell.repoPath, "D:\\base\\projects\\demo");
+assert.equal(opencodeShell.ticketTitle, "opencode task");
+
+const repoShellActions = getTaskPropertyActions("Repo", "D:\\base\\projects\\demo");
+const repoShell = repoShellActions.find(
+  (action) => action.command === "openExternalShell"
+);
+assert.ok(repoShell, "Repo property should expose a Shell action for external terminals");
+assert.equal(repoShell.title, "Shell");
+assert.equal(repoShell.value, "D:\\base\\projects\\demo");
 
 const devinActions = findTaskLinkActions(`# Devin task
 

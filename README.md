@@ -132,7 +132,7 @@ Describe the work here.
 
 `Agent:` and `Repo:` are managed by the runner. `Agent:` stores the session id and `Repo:` stores the working-copy path. The runner infers Codex, Claude, opencode, Kimi, DeepSeek, or Devin from the session id format and session files when resuming existing sessions, so new cards do not need an `Agent Kind:` line. Clear `Agent:` if you intentionally want a card to start a fresh session with a different agent.
 
-The details pane shows recent agent output for Codex, Claude, opencode, Kimi, or DeepSeek sessions. `Connect` opens the matching CLI: Codex sessions use `codex resume`, Claude sessions use `claude --resume`, opencode sessions use `opencode --session --auto`, Kimi sessions use `kimi --session`, DeepSeek sessions use `deepcode --resume`, and Devin sessions use `devin --resume`.
+The details pane shows recent agent output for Codex, Claude, opencode, Kimi, or DeepSeek sessions. `Connect` opens the matching CLI: Codex sessions use `codex resume`, Claude sessions use `claude --resume`, opencode sessions use `opencode --session --auto`, Kimi sessions use `kimi --session`, DeepSeek sessions use `deepcode --resume`, and Devin sessions use `devin --resume`. `Shell` resumes the same session in an external terminal instead of the integrated one: Windows Terminal (`wt.exe`, falling back to `cmd.exe`) on Windows, Terminal.app on macOS, or the system terminal (gnome-terminal, konsole, xfce4-terminal, or xterm) on Linux. Where supported, the shell opens as a new tab in the existing terminal window.
 
 ## Settings
 
