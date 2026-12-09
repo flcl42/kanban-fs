@@ -47,6 +47,7 @@ export function parseTaskMarkdown(
 ): {
   title: string;
   body: string;
+  bodyLineNumbers: number[];
   properties: TaskProperty[];
   tags: string[];
 } {
@@ -58,7 +59,7 @@ export function parseTaskMarkdown(
   const metadataStart = titleIndex === -1 ? 0 : titleIndex + 1;
   const metadataEnd = findNextMarkdownSectionIndex(lines, metadataStart);
   const properties: TaskProperty[] = [];
-  const bodyLines: string[] = [];
+  const bodyLines: number[] = [];
   const tags = new Set<string>();
 
   for (let index = metadataStart; index < lines.length; index += 1) {
@@ -81,12 +82,14 @@ export function parseTaskMarkdown(
         continue;
       }
     }
-    bodyLines.push(lines[index]);
+    bodyLines.push(index);
   }
 
+  const bodyLineNumbers = trimBlankEdges(lines, bodyLines);
   return {
     title,
-    body: trimBlankEdges(bodyLines).join("\n"),
+    body: bodyLineNumbers.map((index) => lines[index]).join("\n"),
+    bodyLineNumbers,
     properties,
     tags: Array.from(tags),
   };
@@ -146,18 +149,18 @@ function isMarkdownSectionHeading(line: string): boolean {
   return /^#{1,6}\s+\S/.test(line.trim());
 }
 
-function trimBlankEdges(lines: string[]): string[] {
+function trimBlankEdges(lines: string[], indices: number[]): number[] {
   let start = 0;
-  let end = lines.length;
+  let end = indices.length;
 
-  while (start < end && lines[start].trim() === "") {
+  while (start < end && lines[indices[start]].trim() === "") {
     start += 1;
   }
-  while (end > start && lines[end - 1].trim() === "") {
+  while (end > start && lines[indices[end - 1]].trim() === "") {
     end -= 1;
   }
 
-  return lines.slice(start, end);
+  return indices.slice(start, end);
 }
 
 function sanitizeTaskDisplayValue(value: string): string {

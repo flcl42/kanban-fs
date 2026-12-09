@@ -509,13 +509,13 @@ assert.match(
 );
 assert.match(
   source,
-  /function renderMarkdownWithTaskLists/,
+  /renderMarkdownWithTaskLists\(text, path\.basename\(cardUri\.fsPath\)\)/,
   "card details should render Markdown through the task-list aware renderer"
 );
 assert.match(
   source,
-  /message\?\.type === "toggleTaskCheckbox"/,
-  "details checkbox changes should be handled by the extension host"
+  /message\?\.type === "editChecklist"/,
+  "details checklist edits should be handled by the extension host"
 );
 assert.match(
   source,
@@ -1930,7 +1930,7 @@ assert.equal(messages.at(-1)?.agentKind, "opencode");
 assert.match(detailsEl.innerHTML, /Owner:/, "details should render non-tag properties");
 assert.match(detailsEl.innerHTML, /Loading description/, "details should show a placeholder before the selected card body loads");
 
-windowListeners.message({
+const sendChecklistDetails = (checklistEditId) => windowListeners.message({
   data: {
     type: "cardDetails",
     cardUri: "file:///task.md",
@@ -1939,8 +1939,11 @@ windowListeners.message({
       Array.from({ length: 55 }, (_, index) => `<p>Description line ${index + 1}</p>`).join(""),
     bodyLineCount: 55,
     updatedAt: 2000,
+    checklistRevision: "current-markdown",
+    checklistEditId,
   },
 });
+sendChecklistDetails();
 
 assert.match(
   detailsEl.innerHTML,
@@ -1962,10 +1965,64 @@ detailsEl.listeners.change({
   target: taskCheckbox,
 });
 
-assert.equal(messages.at(-1)?.type, "toggleTaskCheckbox", "task checkbox changes should patch the card");
+assert.equal(messages.at(-1)?.type, "editChecklist", "task checkbox changes should patch the card");
 assert.equal(messages.at(-1)?.cardUri, "file:///task.md");
-assert.equal(messages.at(-1)?.taskIndex, 0);
-assert.equal(messages.at(-1)?.checked, true);
+assert.equal(messages.at(-1)?.revision, "current-markdown");
+assert.deepEqual({ ...messages.at(-1)?.edit }, { type: "toggle", itemId: 0, checked: true });
+sendChecklistDetails(messages.at(-1).requestId);
+
+const checklistButton = (action, id) => {
+  const button = new FakeElement("button");
+  button.setAttribute("data-checklist-action", action);
+  button.setAttribute("data-checklist-id", id);
+  button.closest = (selector) => selector.includes("[data-checklist-action") ? button : null;
+  return button;
+};
+const clickChecklistButton = (action, id) => {
+  detailsEl.listeners.click({
+    target: checklistButton(action, id),
+    preventDefault() {},
+    stopPropagation() {},
+  });
+  const message = messages.at(-1);
+  assert.equal(message.type, "editChecklist");
+  sendChecklistDetails(message.requestId);
+  return { ...message.edit };
+};
+assert.deepEqual(clickChecklistButton("listEnd", 4), { type: "add", position: "listEnd", targetId: 4 });
+assert.deepEqual(clickChecklistButton("child", 0), { type: "add", position: "child", targetId: 0 });
+assert.deepEqual(clickChecklistButton("editText", 0), { type: "editText", itemId: 0 });
+assert.deepEqual(clickChecklistButton("remove", 0), { type: "remove", itemId: 0 });
+
+const checklistRow = new FakeElement("span");
+checklistRow.setAttribute("data-checklist-row", "7");
+checklistRow.closest = (selector) => selector.includes("[data-checklist-row]") ? checklistRow : null;
+const checklistHandle = new FakeElement("span");
+checklistHandle.setAttribute("data-checklist-grip", "0");
+checklistHandle.closest = (selector) => selector === "[data-checklist-grip]" ? checklistHandle : null;
+const dropChecklistItem = (target, clientY) => {
+  const transfer = { setData() {} };
+  detailsEl.listeners.dragstart({ target: checklistHandle, dataTransfer: transfer });
+  assert.equal(transfer.effectAllowed, "move");
+  let canDrop = false;
+  detailsEl.listeners.dragover({
+    target,
+    clientY,
+    dataTransfer: transfer,
+    preventDefault() { canDrop = true; },
+  });
+  assert.equal(canDrop, true, "checklist drop should be allowed");
+  assert.equal(transfer.dropEffect, "move");
+  detailsEl.listeners.drop({ target, clientY, preventDefault() {}, stopPropagation() {} });
+  const message = messages.at(-1);
+  assert.equal(message.type, "editChecklist");
+  sendChecklistDetails(message.requestId);
+  return { ...message.edit };
+};
+assert.deepEqual(dropChecklistItem(checklistRow, 5), { type: "move", itemId: 0, position: "before", targetId: 7 });
+assert.deepEqual(dropChecklistItem(checklistRow, 90), { type: "move", itemId: 0, position: "after", targetId: 7 });
+assert.deepEqual(dropChecklistItem(checklistButton("listEnd", 4), 5), { type: "move", itemId: 0, position: "listEnd", targetId: 4 });
+assert.deepEqual(dropChecklistItem(checklistButton("child", 7), 5), { type: "move", itemId: 0, position: "child", targetId: 7 });
 assert.doesNotMatch(
   detailsEl.innerHTML,
   /Tags:/,

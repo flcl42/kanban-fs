@@ -52,6 +52,7 @@ Useful board actions:
 - Double-click a column title to rename its display title in `.kanban`.
 - Use the bump button on a card to move it to the top of its column.
 - Use property actions in the details panel to open local paths, URLs, repositories, or VS Code windows.
+- Add, edit, or delete to-dos and subitems in the card preview. Drag an item's handle to reorder it or move it between lists.
 
 The `.kanban` file is YAML. The optional `folders` section controls column order and display names:
 

@@ -28,6 +28,12 @@ import {
   type TaskProperty,
 } from "./task-metadata";
 import {
+  applyChecklistEdit,
+  readChecklistItemText,
+  renderMarkdownWithTaskLists,
+  type ChecklistEdit,
+} from "./task-checklists";
+import {
   findTaskLinkActions,
   getTaskAgentKindHint,
   getTaskPropertyActions,
@@ -171,10 +177,6 @@ type WorkspaceMoveCallback = (
   destinationPath: string
 ) => void;
 
-const md = new MarkdownIt({
-  html: false,
-  linkify: true,
-});
 const agentOutputMd = new MarkdownIt({
   html: false,
   linkify: true,
@@ -1599,6 +1601,34 @@ class KanbanEditorProvider implements vscode.CustomEditorProvider {
       );
       await nextMutation;
     };
+    const sendCardDetails = async (
+      cardUri: string, requestedUpdatedAt: number, checklistEditId?: number
+    ) => {
+      try {
+        const details = await this.readCardDetails(document.uri, cardUri);
+        webviewPanel.webview.postMessage({
+          type: "cardDetails",
+          requestedUpdatedAt: checklistEditId === undefined ? requestedUpdatedAt : 0,
+          checklistEditId,
+          ...details,
+        });
+        if (details.currentCardUri !== cardUri) {
+          scheduleBoardRefresh();
+        }
+      } catch {
+        scheduleBoardRefresh();
+        webviewPanel.webview.postMessage({
+          type: "cardDetails",
+          cardUri,
+          currentCardUri: cardUri,
+          requestedUpdatedAt,
+          checklistEditId,
+          bodyHtml: "",
+          bodyLineCount: 0,
+          updatedAt: 0,
+        });
+      }
+    };
     const detailsPaneWidthListener = vscode.workspace.onDidChangeConfiguration(
       (event) => {
         if (
@@ -1933,52 +1963,48 @@ class KanbanEditorProvider implements vscode.CustomEditorProvider {
         return;
       }
       if (message?.type === "requestCardDetails" && message?.cardUri) {
-        const cardUri = String(message.cardUri);
-        try {
-          const details = await this.readCardDetails(document.uri, cardUri);
-          webviewPanel.webview.postMessage({
-            type: "cardDetails",
-            requestedUpdatedAt: Number(message?.updatedAt),
-            ...details,
-          });
-          if (details.currentCardUri !== cardUri) {
-            scheduleBoardRefresh();
-          }
-        } catch {
-          scheduleBoardRefresh();
-          webviewPanel.webview.postMessage({
-            type: "cardDetails",
-            cardUri,
-            currentCardUri: cardUri,
-            requestedUpdatedAt: Number(message?.updatedAt),
-            bodyHtml: "",
-            bodyLineCount: 0,
-            updatedAt: 0,
-          });
-        }
+        await sendCardDetails(String(message.cardUri), Number(message?.updatedAt));
         return;
       }
-      if (message?.type === "toggleTaskCheckbox" && message?.cardUri) {
+      if (message?.type === "editChecklist" && message?.cardUri && message?.edit) {
         const cardUri = String(message.cardUri);
-        const resolvedCardUri = await this.resolveCurrentCardUri(document.uri, cardUri);
-        if (!resolvedCardUri) {
+        const revision = String(message.revision ?? "");
+        try {
+          let edit = message.edit as ChecklistEdit;
+          if (edit.type === "add" || edit.type === "editText") {
+            let value: string | undefined;
+            if (edit.type === "editText") {
+              const { card, text } = await this.readChecklistSnapshot(document.uri, cardUri, revision);
+              const itemText = readChecklistItemText(text, path.basename(card.uri.fsPath), edit.itemId);
+              if (itemText === null) {
+                throw new Error("That to-do is no longer available.");
+              }
+              value = itemText;
+            }
+            const text = await vscode.window.showInputBox({
+              prompt: edit.type === "editText"
+                ? "Edit to-do"
+                : edit.position === "child" ? "New subitem" : "New to-do",
+              value,
+              ignoreFocusOut: true,
+              validateInput: (value) => value.trim() ? undefined : "Enter a to-do.",
+            });
+            if (text === undefined) {
+              return;
+            }
+            edit = { ...edit, text };
+          }
+          await runBoardMutation(() => this.updateTaskChecklist(
+            document.uri, cardUri, revision, edit
+          ));
           await sendBoard();
-          return;
+        } catch (error) {
+          void vscode.window.showWarningMessage(
+            error instanceof Error ? error.message : "Could not edit the checklist."
+          );
+        } finally {
+          await sendCardDetails(cardUri, Number(message.updatedAt), Number(message.requestId));
         }
-        await runBoardMutation(() =>
-          this.updateTaskCheckbox(
-            resolvedCardUri.toString(),
-            Number(message?.taskIndex),
-            Boolean(message?.checked)
-          )
-        );
-        await sendBoard();
-        const details = await this.readCardDetails(document.uri, cardUri);
-        webviewPanel.webview.postMessage({
-          type: "cardDetails",
-          requestedUpdatedAt: Number(message?.updatedAt),
-          ...details,
-        });
         return;
       }
       if (message?.type === "saveDetailsPaneWidth") {
@@ -2364,6 +2390,7 @@ class KanbanEditorProvider implements vscode.CustomEditorProvider {
     currentCardUri: string;
     bodyHtml: string;
     bodyLineCount: number;
+    checklistRevision: string;
     updatedAt: number;
   }> {
     const cardUri = await this.resolveCurrentCardUri(kanbanUri, cardUriString);
@@ -2374,67 +2401,59 @@ class KanbanEditorProvider implements vscode.CustomEditorProvider {
       throw new Error("Card details are only available for local file cards.");
     }
 
-    const raw = await vscode.workspace.fs.readFile(cardUri);
-    const text = Buffer.from(raw).toString("utf8");
-    const { body } = parseTaskMarkdown(text, path.basename(cardUri.fsPath));
+    const card = await vscode.workspace.openTextDocument(cardUri);
+    const text = card.getText();
     const stat = await vscode.workspace.fs.stat(cardUri);
-    const bodyLineCount = String(body || "")
-      .split(/\r?\n/)
-      .filter((line) => line.trim().length > 0).length;
     return {
       cardUri: cardUriString,
       currentCardUri: cardUri.toString(),
-      bodyHtml: renderMarkdownWithTaskLists(body || ""),
-      bodyLineCount,
+      ...renderMarkdownWithTaskLists(text, path.basename(cardUri.fsPath)),
+      checklistRevision: createHash("sha256").update(text).digest("hex"),
       updatedAt: stat.mtime,
     };
   }
 
-  private async updateTaskCheckbox(
+  private async readChecklistSnapshot(
+    kanbanUri: vscode.Uri,
     cardUriString: string,
-    taskIndex: number,
-    checked: boolean
+    revision: string
+  ): Promise<{ card: vscode.TextDocument; text: string }> {
+    const cardUri = await this.resolveCurrentCardUri(kanbanUri, cardUriString);
+    if (!cardUri || cardUri.scheme !== "file" ||
+        normalizeMovePath(path.dirname(path.dirname(cardUri.fsPath))) !==
+          normalizeMovePath(path.dirname(kanbanUri.fsPath))) {
+      throw new Error("That ticket moved or was deleted.");
+    }
+
+    const card = await vscode.workspace.openTextDocument(cardUri);
+    const text = card.getText();
+    if (createHash("sha256").update(text).digest("hex") !== revision) {
+      throw new Error("The card changed. Try the checklist edit again.");
+    }
+    return { card, text };
+  }
+
+  private async updateTaskChecklist(
+    kanbanUri: vscode.Uri,
+    cardUriString: string,
+    revision: string,
+    edit: ChecklistEdit
   ): Promise<void> {
-    if (!Number.isInteger(taskIndex) || taskIndex < 0) {
+    const { card, text } = await this.readChecklistSnapshot(kanbanUri, cardUriString, revision);
+    const cardUri = card.uri;
+    const updated = applyChecklistEdit(text, path.basename(cardUri.fsPath), edit);
+    if (updated === text) {
       return;
     }
-
-    const cardUri = vscode.Uri.parse(cardUriString);
-    if (cardUri.scheme !== "file") {
-      return;
+    const context = this.createEditContext();
+    await this.queueContentEdit(context, cardUri, updated);
+    if (card.getText() !== text) {
+      throw new Error("The card changed. Try the checklist edit again.");
     }
-
-    const existing = await this.readExistingText(cardUri);
-    if (existing === null) {
-      return;
+    const save = !card.isDirty;
+    if (!await vscode.workspace.applyEdit(context.edit) || (save && !await card.save())) {
+      throw new Error("Could not save the checklist edit.");
     }
-
-    const lines = existing.split(/\r?\n/);
-    let currentTaskIndex = 0;
-    let changed = false;
-
-    for (let index = 0; index < lines.length; index += 1) {
-      const line = lines[index];
-      const match = line.match(/^(\s*(?:[-+*]|\d+[.)])\s+\[)([ xX])(\])/);
-      if (!match) {
-        continue;
-      }
-      if (currentTaskIndex === taskIndex) {
-        const nextMarker = checked ? "x" : " ";
-        if (match[2] !== nextMarker) {
-          lines[index] = `${match[1]}${nextMarker}${match[3]}${line.slice(match[0].length)}`;
-          changed = true;
-        }
-        break;
-      }
-      currentTaskIndex += 1;
-    }
-
-    if (!changed) {
-      return;
-    }
-
-    await this.applyContentEdit(cardUri, lines.join("\n"));
   }
 
   private async readColumnMeta(
@@ -6353,11 +6372,74 @@ class KanbanEditorProvider implements vscode.CustomEditorProvider {
       padding: 0;
       background: transparent;
     }
+    .checklist-item, .checklist-footer {
+      list-style: none;
+    }
+    .checklist-row {
+      display: flex;
+      align-items: flex-start;
+      gap: 5px;
+      border-radius: 3px;
+    }
+    .checklist-label {
+      min-width: 0;
+      flex: 1;
+      overflow-wrap: anywhere;
+    }
+    .checklist-handle, .checklist-button, .checklist-add {
+      color: var(--muted);
+      border: 0;
+      border-radius: 3px;
+      background: transparent;
+      font: inherit;
+    }
+    .checklist-handle, .checklist-button {
+      flex: none;
+      padding: 0 3px;
+      line-height: 1.45;
+    }
+    .checklist-handle {
+      cursor: grab;
+      user-select: none;
+    }
+    .checklist-button, .checklist-add {
+      cursor: pointer;
+    }
+    .checklist-add {
+      display: block;
+      width: 100%;
+      margin: 3px 0;
+      padding: 2px 4px;
+      text-align: left;
+    }
+    .checklist-button:hover, .checklist-add:hover, .checklist-handle:hover {
+      color: var(--ink);
+      background: var(--accent-soft);
+    }
+    .checklist-button:focus-visible, .checklist-add:focus-visible {
+      outline: 1px solid var(--vscode-focusBorder, var(--accent));
+    }
     .task-list-checkbox {
-      margin: 0 6px 0 0;
-      vertical-align: -2px;
+      flex: none;
+      margin: 3px 0 0;
       accent-color: var(--accent);
       cursor: pointer;
+    }
+    .checklist-dragging {
+      opacity: 0.55;
+    }
+    .checklist-drop-before {
+      box-shadow: inset 0 2px var(--accent);
+    }
+    .checklist-drop-after, .checklist-drop-listEnd {
+      box-shadow: inset 0 -2px var(--accent);
+    }
+    .checklist-drop-child {
+      outline: 1px solid var(--accent);
+      background: var(--accent-soft);
+    }
+    .checklist-editing :is(.checklist-button, .checklist-add, .checklist-handle, .task-list-checkbox) {
+      cursor: progress;
     }
     .description-frame.collapsed {
       max-height: 40rem;
@@ -6599,6 +6681,11 @@ class KanbanEditorProvider implements vscode.CustomEditorProvider {
     const gitStatusCache = new Map();
     const agentOutputCache = new Map();
     const cardDetailsCache = new Map();
+    let expandedDescriptionCard = null;
+    let pendingChecklistEdit = null;
+    let nextChecklistEditId = 0;
+    let draggingChecklistItem = null;
+    let checklistDropIndicator = null;
     let refreshTimer = null;
     let detailsRefreshTimer = null;
     let readyRetryTimer = null;
@@ -6606,6 +6693,7 @@ class KanbanEditorProvider implements vscode.CustomEditorProvider {
     let hasInitialBoardResponse = false;
     const cardDragType = "application/x-kanban-card";
     const columnDragType = "application/x-kanban-column";
+    const checklistDragType = "application/x-kanban-checklist";
     const isMac = navigator.platform.toLowerCase().includes("mac");
     const searchShortcutLabel = isMac ? "Cmd+F" : "Ctrl+F";
     const detailsPaneMinWidth = ${MIN_DETAILS_PANE_WIDTH};
@@ -7187,7 +7275,7 @@ class KanbanEditorProvider implements vscode.CustomEditorProvider {
       if (!bodyHtml) {
         return '<div class="empty">No description.</div>';
       }
-      const collapsed = Number(details?.bodyLineCount || 0) > 50;
+      const collapsed = Number(details?.bodyLineCount || 0) > 50 && expandedDescriptionCard !== card.uri;
       return \`
         <div class="description-frame\${collapsed ? " collapsed" : ""}" data-description-frame>
           \${bodyHtml}
@@ -7225,7 +7313,7 @@ class KanbanEditorProvider implements vscode.CustomEditorProvider {
         return;
       }
       selectedCard = card;
-      if (!detailsPaneVisible) {
+      if (!detailsPaneVisible || draggingChecklistItem?.cardUri === card.uri) {
         return;
       }
       const created = new Date(card.createdAt);
@@ -8416,27 +8504,173 @@ class KanbanEditorProvider implements vscode.CustomEditorProvider {
     window.addEventListener("click", hideCardContextMenu);
     window.addEventListener("scroll", hideCardContextMenu, true);
 
-    detailsEl.addEventListener("change", (event) => {
-      const target = event.target instanceof Element
-        ? event.target
-        : null;
-      if (!target || target.getAttribute("type") !== "checkbox") {
-        return;
+    const checklistId = (element, attribute) => {
+      const value = element?.getAttribute(attribute);
+      return typeof value === "string" && /^[0-9]+$/.test(value) ? Number(value) : undefined;
+    };
+
+    const checklistRevision = () => {
+      const details = cardDetailsCache.get(selectedCard?.uri);
+      if (details?.state === "ready" && details.updatedAt === selectedCard?.updatedAt) {
+        return details.checklistRevision;
       }
-      const taskIndex = Number(target.getAttribute("data-task-index"));
-      if (!Number.isInteger(taskIndex) || !selectedCard?.uri) {
-        return;
+      return "";
+    };
+
+    const editChecklist = (edit, revision = checklistRevision()) => {
+      if (!selectedCard?.uri || !revision || pendingChecklistEdit !== null) {
+        return false;
       }
+      pendingChecklistEdit = ++nextChecklistEditId;
+      detailsEl.classList.add("checklist-editing");
+      detailsEl.setAttribute("aria-busy", "true");
       vscode.postMessage({
-        type: "toggleTaskCheckbox",
+        type: "editChecklist",
         cardUri: selectedCard.uri,
         updatedAt: selectedCard.updatedAt,
-        taskIndex,
-        checked: Boolean(target.checked),
+        revision,
+        requestId: pendingChecklistEdit,
+        edit,
       });
+      return true;
+    };
+
+    const updateChecklistDropIndicator = (placement) => {
+      if (checklistDropIndicator?.element === placement?.element &&
+          checklistDropIndicator?.position === placement?.position) {
+        return;
+      }
+      if (checklistDropIndicator) {
+        checklistDropIndicator.element.classList.remove("checklist-drop-" + checklistDropIndicator.position);
+      }
+      checklistDropIndicator = placement;
+      if (placement) {
+        placement.element.classList.add("checklist-drop-" + placement.position);
+      }
+    };
+
+    const resolveChecklistDrop = (event) => {
+      if (!draggingChecklistItem || draggingChecklistItem.cardUri !== selectedCard?.uri ||
+          draggingChecklistItem.revision !== checklistRevision()) {
+        return null;
+      }
+      const target = event.target instanceof Element
+        ? event.target.closest('[data-checklist-row], [data-checklist-action="child"], [data-checklist-action="listEnd"]')
+        : null;
+      if (!target || draggingChecklistItem.source?.contains(target)) {
+        return null;
+      }
+      const action = target.getAttribute("data-checklist-action");
+      if (action === "child" || action === "listEnd") {
+        const targetId = checklistId(target, "data-checklist-id");
+        return targetId === undefined ? null : { position: action, targetId, element: target };
+      }
+      const targetId = checklistId(target, "data-checklist-row");
+      if (targetId === undefined || targetId === draggingChecklistItem.itemId) {
+        return null;
+      }
+      const rect = target.getBoundingClientRect();
+      const position = event.clientY < rect.top + rect.height / 2 ? "before" : "after";
+      return { position, targetId, element: target };
+    };
+
+    const finishChecklistDrag = () => {
+      if (!draggingChecklistItem) {
+        return;
+      }
+      draggingChecklistItem.source?.classList.remove("checklist-dragging");
+      draggingChecklistItem = null;
+      updateChecklistDropIndicator(null);
+      if (selectedCard) {
+        renderDetails(selectedCard);
+      }
+    };
+
+    detailsEl.addEventListener("dragstart", (event) => {
+      const handle = event.target instanceof Element
+        ? event.target.closest("[data-checklist-grip]")
+        : null;
+      const itemId = checklistId(handle, "data-checklist-grip");
+      const revision = checklistRevision();
+      if (itemId === undefined || !event.dataTransfer || !revision ||
+          pendingChecklistEdit !== null) {
+        if (handle) {
+          event.preventDefault();
+        }
+        return;
+      }
+      const source = handle.closest("[data-checklist-item]");
+      draggingChecklistItem = { itemId, cardUri: selectedCard.uri, revision, source };
+      source?.classList.add("checklist-dragging");
+      event.dataTransfer.setData(checklistDragType, String(itemId));
+      event.dataTransfer.effectAllowed = "move";
+    });
+
+    detailsEl.addEventListener("dragover", (event) => {
+      if (!draggingChecklistItem) {
+        return;
+      }
+      const placement = resolveChecklistDrop(event);
+      updateChecklistDropIndicator(placement);
+      if (placement) {
+        event.preventDefault();
+        if (event.dataTransfer) {
+          event.dataTransfer.dropEffect = "move";
+        }
+      }
+    });
+
+    detailsEl.addEventListener("dragleave", (event) => {
+      if (checklistDropIndicator && (!(event.relatedTarget instanceof Element) ||
+          !checklistDropIndicator.element.contains(event.relatedTarget))) {
+        updateChecklistDropIndicator(null);
+      }
+    });
+
+    detailsEl.addEventListener("drop", (event) => {
+      const placement = resolveChecklistDrop(event);
+      if (!placement) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      editChecklist({
+        type: "move",
+        itemId: draggingChecklistItem.itemId,
+        position: placement.position,
+        targetId: placement.targetId,
+      }, draggingChecklistItem.revision);
+      finishChecklistDrag();
+    });
+    window.addEventListener("dragend", finishChecklistDrag);
+
+    detailsEl.addEventListener("change", (event) => {
+      const target = event.target instanceof Element ? event.target : null;
+      const itemId = checklistId(target, "data-task-index");
+      if (itemId === undefined || target.getAttribute("type") !== "checkbox") {
+        return;
+      }
+      if (!editChecklist({ type: "toggle", itemId, checked: Boolean(target.checked) })) {
+        target.checked = !target.checked;
+      }
     });
 
     detailsEl.addEventListener("click", (event) => {
+      const checklistButton = event.target instanceof Element
+        ? event.target.closest("[data-checklist-action]")
+        : null;
+      const checklistAction = checklistButton?.getAttribute("data-checklist-action");
+      if (checklistAction) {
+        event.preventDefault();
+        event.stopPropagation();
+        const targetId = checklistId(checklistButton, "data-checklist-id");
+        if (checklistAction === "remove" || checklistAction === "editText") {
+          editChecklist({ type: checklistAction, itemId: targetId });
+        } else {
+          editChecklist({ type: "add", position: checklistAction, targetId });
+        }
+        return;
+      }
       const actionButton = event.target instanceof Element
         ? event.target.closest("[data-action-type]")
         : null;
@@ -8448,6 +8682,7 @@ class KanbanEditorProvider implements vscode.CustomEditorProvider {
       const actionType = actionButton.getAttribute("data-action-type");
       const actionValue = actionButton.getAttribute("data-action-value");
       if (actionType === "expandDescription") {
+        expandedDescriptionCard = selectedCard?.uri;
         const frame = detailsEl.querySelector("[data-description-frame]");
         if (frame) {
           frame.classList.remove("collapsed");
@@ -8524,7 +8759,7 @@ class KanbanEditorProvider implements vscode.CustomEditorProvider {
     });
     detailsEl.addEventListener("dblclick", (event) => {
       const actionButton = event.target instanceof Element
-        ? event.target.closest("[data-action-type]")
+        ? event.target.closest("[data-action-type], [data-checklist-action], [data-checklist-grip], .task-list-checkbox")
         : null;
       if (actionButton) {
         return;
@@ -8610,6 +8845,11 @@ class KanbanEditorProvider implements vscode.CustomEditorProvider {
         }
       }
       if (message?.type === "cardDetails") {
+        if (message?.checklistEditId === pendingChecklistEdit) {
+          pendingChecklistEdit = null;
+          detailsEl.classList.remove("checklist-editing");
+          detailsEl.setAttribute("aria-busy", "false");
+        }
         const cardUri = String(message?.cardUri || "").trim();
         const currentCardUri = String(message?.currentCardUri || cardUri).trim();
         const requestedUpdatedAt = Number(message?.requestedUpdatedAt);
@@ -8618,6 +8858,7 @@ class KanbanEditorProvider implements vscode.CustomEditorProvider {
           state: "ready",
           bodyHtml: String(message?.bodyHtml || ""),
           bodyLineCount: Number(message?.bodyLineCount || 0),
+          checklistRevision: String(message?.checklistRevision || ""),
           updatedAt: Number.isFinite(requestedUpdatedAt) && requestedUpdatedAt > 0
             ? requestedUpdatedAt
             : actualUpdatedAt,
@@ -8801,22 +9042,6 @@ function buildCardSearchText(
   return [title, fileName, body, ...tags, propertiesText]
     .join("\n")
     .toLowerCase();
-}
-
-function renderMarkdownWithTaskLists(markdown: string): string {
-  let taskIndex = 0;
-  return md.render(markdown).replace(
-    /(<li\b[^>]*>\s*(?:<p>)?)\[( |x|X)\]\s+/g,
-    (_match, prefix: string, marker: string) => {
-      const checked = marker.toLowerCase() === "x";
-      const checkbox =
-        `<input class="task-list-checkbox" type="checkbox" data-task-index="${taskIndex}"` +
-        (checked ? " checked" : "") +
-        " /> ";
-      taskIndex += 1;
-      return `${prefix}${checkbox}`;
-    }
-  );
 }
 
 function normalizeAgentOutputMarkdown(markdown: string): string {
