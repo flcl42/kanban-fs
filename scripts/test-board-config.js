@@ -65,6 +65,11 @@ assert.equal(
   false,
   "unlisted directory names should not be ignored"
 );
+assert.equal(
+  isIgnoredFolder(ignoredConfig, ".kanban-p2p"),
+  true,
+  "dot folders such as runner state should never be board columns"
+);
 
 const topConfig = parseBoardConfig(`top:
   - Doing/task.md

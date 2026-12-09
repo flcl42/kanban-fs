@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../../client/Kanban.P2P.Client/Kanban.P2P.Client.csproj" />
+    <ProjectReference Include="../../transport/Kanban.P2P.Transport/Kanban.P2P.Transport.csproj" />
+  </ItemGroup>
+
+</Project>

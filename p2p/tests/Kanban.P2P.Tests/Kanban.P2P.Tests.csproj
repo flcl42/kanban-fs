@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <IsTestProject>true</IsTestProject>
+    <IsPackable>false</IsPackable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.10.0" />
+    <PackageReference Include="MSTest.TestAdapter" Version="3.1.1" />
+    <PackageReference Include="MSTest.TestFramework" Version="3.1.1" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../../client/Kanban.P2P.Client/Kanban.P2P.Client.csproj" />
+    <ProjectReference Include="../../cli/Kanban.P2P.Cli/Kanban.P2P.Cli.csproj" />
+    <ProjectReference Include="../../relay/Kanban.P2P.Relay/Kanban.P2P.Relay.csproj" />
+  </ItemGroup>
+
+</Project>

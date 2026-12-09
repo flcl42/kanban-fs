@@ -1,0 +1,21 @@
+<Solution>
+  <Folder Name="/cli/">
+    <Project Path="cli/Kanban.P2P.Cli/Kanban.P2P.Cli.csproj" />
+  </Folder>
+  <Folder Name="/client/">
+    <Project Path="client/Kanban.P2P.Client/Kanban.P2P.Client.csproj" />
+  </Folder>
+  <Folder Name="/mobile/">
+    <Project Path="mobile/Kanban.Mobile.Core/Kanban.Mobile.Core.csproj" />
+  </Folder>
+  <Folder Name="/relay/">
+    <Project Path="relay/Kanban.P2P.Relay/Kanban.P2P.Relay.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Kanban.P2P.Tests/Kanban.P2P.Tests.csproj" />
+    <Project Path="tests/Kanban.Mobile.Core.Tests/Kanban.Mobile.Core.Tests.csproj" />
+  </Folder>
+  <Folder Name="/transport/">
+    <Project Path="transport/Kanban.P2P.Transport/Kanban.P2P.Transport.csproj" />
+  </Folder>
+</Solution>

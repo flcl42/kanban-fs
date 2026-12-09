@@ -47,6 +47,8 @@ assert.ok(
   "webview message listener should be registered before loading HTML"
 );
 assert.match(html, /Loading board\.\.\./, "webview should show an initial loading state");
+assert.match(html, /id="mobile-pairing-button"/, "toolbar should offer the mobile pairing QR code");
+assert.match(source, /type === "showPairingQr"[\s\S]*?this\.showPairingQr\(document\.uri\)/, "toolbar button should open the pairing QR panel");
 assert.match(
   scriptMatch[1],
   /readyRetryTimer[\s\S]*requestInitialBoard\(\);[\s\S]*setInterval/,

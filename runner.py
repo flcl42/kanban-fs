@@ -7,6 +7,7 @@ import datetime as dt
 import enum
 import errno
 import hashlib
+import importlib.util
 import json
 import ntpath
 import os
@@ -29,11 +30,15 @@ from urllib.parse import quote
 
 
 IS_WINDOWS = os.name == "nt"
+WINDOWS_BACKGROUND_FLAGS = (
+    subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP if IS_WINDOWS else 0
+)
 ENCODING = "utf-8"
 # surrogateescape maps only undecodable bytes 0x80..0xff to U+DC80..U+DCFF.
 CARD_BYTE_FALLBACK = dict(enumerate(bytes(range(128, 256)).decode("cp1252", errors="replace"), 0xDC80))
 REPOSITORY_SWEEP_INTERVAL_SECONDS = 5 * 60
 GIT_COMMAND_TIMEOUT_SECONDS = 12 * 60
+WORKER_START_TIMEOUT_SECONDS = 30
 OUTPUT_TAIL_LINES = 10
 OUTPUT_LINE_CHARS = 4096
 MODEL_EFFORT_LEVELS = {"minimal", "low", "medium", "high", "xhigh", "max", "ultra"}
@@ -46,26 +51,38 @@ class ShutdownRequested(RuntimeError):
 
 class RunnerShutdown:
     def __init__(self) -> None:
-        self.requests = 0
+        self.requested = False
 
     def is_set(self) -> bool:
-        return self.requests > 0
+        return self.requested
 
-    def check_force(self) -> None:
-        if self.requests >= 2:
-            raise ShutdownRequested("interrupted by a second shutdown request")
+
+def try_lock_file(handle) -> bool:
+    try:
+        if IS_WINDOWS:
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        if exc.errno not in (errno.EACCES, errno.EAGAIN):
+            raise
+        return False
+    return True
 
 
 @contextmanager
-def owned_agent_process(shutdown: RunnerShutdown, args: list[str], **options):
-    shutdown.check_force()
+def owned_agent_process(args: list[str], **options):
     # Suspend Windows launches until their job owns the process and its future descendants.
-    flags = subprocess.CREATE_NEW_PROCESS_GROUP | 0x4 if IS_WINDOWS else 0
+    flags = WINDOWS_BACKGROUND_FLAGS | 0x4 if IS_WINDOWS else 0
     with subprocess.Popen(args, start_new_session=not IS_WINDOWS, creationflags=flags, **options) as process:
         tree = windows_agent_job(process) if IS_WINDOWS else nullcontext(lambda: terminate_process_tree(process.pid))
         with tree as kill_tree:
             try:
-                shutdown.check_force()
                 yield process, kill_tree
             except BaseException:
                 kill_tree()
@@ -118,7 +135,6 @@ class KanbanFolder:
 class ActiveAgent:
     task_path: str
     repo_path: str
-    agent_id: str
     agent_kind: AgentKind
 
 
@@ -179,6 +195,8 @@ class OrchestratorSettings:
     deepseek_executable: str
     opencode_executable: str
     devin_executable: str
+    p2p_enabled: bool = True
+    p2p_relays: tuple[str, ...] = ()
 
     @staticmethod
     def parse(argv: Sequence[str], default_root: str) -> "OrchestratorSettings":
@@ -206,6 +224,13 @@ class OrchestratorSettings:
         parser.add_argument("--deepseek-executable", default=None)
         parser.add_argument("--opencode-executable", default=None)
         parser.add_argument("--devin-executable", default=None)
+        parser.add_argument(
+            "--p2p-relay",
+            action="append",
+            default=None,
+            help="Relay multiaddr including /p2p/<relay id> for mobile access. Repeatable; overrides kanban.p2p.relays.",
+        )
+        parser.add_argument("--no-p2p", action="store_true", help="Disable mobile access over libp2p.")
         args = parser.parse_args(argv)
 
         if args.max_agents < 1:
@@ -254,6 +279,12 @@ class OrchestratorSettings:
             "kanban.defaultModels",
         )
         default_models.update(read_board_default_models(root_path))
+        p2p_relays = (
+            [relay.strip() for relay in args.p2p_relay if relay.strip()]
+            if args.p2p_relay is not None
+            else settings_string_list(vscode_settings, "kanban.p2p.relays")
+        )
+        p2p_enabled = not args.no_p2p and settings_bool(vscode_settings, "kanban.p2p.enabled", True)
 
         return OrchestratorSettings(
             root_path=root_path,
@@ -270,6 +301,8 @@ class OrchestratorSettings:
             deepseek_executable=deepseek_executable.strip() or "deepcode",
             opencode_executable=opencode_executable.strip() or "opencode",
             devin_executable=devin_executable.strip() or "devin",
+            p2p_enabled=p2p_enabled,
+            p2p_relays=tuple(p2p_relays),
         )
 
 
@@ -288,6 +321,8 @@ def load_vscode_kanban_settings(root_path: str, invocation_directory: str) -> di
             "kanban.deepseekExecutable",
             "kanban.opencodeExecutable",
             "kanban.devinExecutable",
+            "kanban.p2p.relays",
+            "kanban.p2p.enabled",
         ]:
             if key in data:
                 merged[key] = data[key]
@@ -422,6 +457,20 @@ def settings_object(settings: dict[str, object], key: str) -> dict[str, object] 
     return value if isinstance(value, dict) else None
 
 
+def settings_string_list(settings: dict[str, object], key: str) -> list[str]:
+    value = settings.get(key)
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, list):
+        return []
+    return [item.strip() for item in value if isinstance(item, str) and item.strip()]
+
+
+def settings_bool(settings: dict[str, object], key: str, default: bool) -> bool:
+    value = settings.get(key)
+    return value if isinstance(value, bool) else default
+
+
 class BoardPaths:
     def __init__(self, root: str) -> None:
         self.root = os.path.abspath(root)
@@ -467,8 +516,9 @@ class BoardPaths:
 
 
 class LogSink:
-    def __init__(self, path: str) -> None:
+    def __init__(self, path: str, *, echo: bool = True) -> None:
         self.path = path
+        self.echo = echo
         self._lock = threading.Lock()
         os.makedirs(os.path.dirname(path), exist_ok=True)
 
@@ -485,55 +535,157 @@ class LogSink:
         timestamp = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         line = f"[{timestamp}] {level} {message}"
         with self._lock:
-            try:
-                print(line, flush=True)
-            except UnicodeEncodeError:
-                encoding = getattr(sys.stdout, "encoding", None) or ENCODING
+            if self.echo:
                 try:
-                    sys.stdout.buffer.write(
-                        (line + "\n").encode(encoding, errors="replace")
-                    )
-                    sys.stdout.flush()
-                except Exception:
-                    pass
+                    print(line, flush=True)
+                except UnicodeEncodeError:
+                    encoding = getattr(sys.stdout, "encoding", None) or ENCODING
+                    try:
+                        sys.stdout.buffer.write(
+                            (line + "\n").encode(encoding, errors="replace")
+                        )
+                        sys.stdout.flush()
+                    except Exception:
+                        pass
             with open(self.path, "a", encoding=ENCODING, newline="") as handle:
                 handle.write(line + "\n")
 
 
+class AgentWorkers:
+    def __init__(self, logs_root: str, log: LogSink) -> None:
+        self.directory = Path(logs_root, "agents")
+        self.log = log
+        self.processes: dict[Path, subprocess.Popen] = {}
+
+    def start(self, agent: ActiveAgent, settings: OrchestratorSettings) -> Path:
+        self.directory.mkdir(exist_ok=True)
+        request = {
+            "task_path": agent.task_path,
+            "repo_path": agent.repo_path,
+            "agent_kind": agent.agent_kind.value,
+            "settings": {
+                **vars(settings),
+                "codex_mode": settings.codex_mode.value,
+                "default_agent": format_default_agent(settings.default_agent),
+                "default_models": {
+                    kind.value: model.raw for kind, model in settings.default_models.items()
+                },
+            },
+        }
+        name = sanitize_file_name(Path(agent.task_path).stem)[:40]
+        temporary = None
+        request_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                dir=self.directory, prefix=f"{name}-", suffix=".tmp", delete=False
+            ) as output:
+                temporary = Path(output.name)
+                # Keep byte zero free for the Windows lock while readers inspect the request.
+                output.write(b"\n" + json.dumps(request).encode(ENCODING))
+            request_path = temporary.with_suffix(".json")
+            log_path = temporary.with_suffix(".log")
+            os.replace(temporary, request_path)
+            args = [sys.executable, os.path.abspath(__file__), "--agent-worker", str(request_path)]
+            options = {
+                "cwd": settings.invocation_directory,
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+                "start_new_session": not IS_WINDOWS,
+            }
+            if IS_WINDOWS:
+                try:
+                    process = subprocess.Popen(
+                        args,
+                        creationflags=WINDOWS_BACKGROUND_FLAGS | subprocess.CREATE_BREAKAWAY_FROM_JOB,
+                        **options,
+                    )
+                except OSError as exc:
+                    # Some Windows jobs restrict breakaway. The worker can still leave the console.
+                    if getattr(exc, "winerror", None) != 5:
+                        raise
+                    process = subprocess.Popen(args, creationflags=WINDOWS_BACKGROUND_FLAGS, **options)
+            else:
+                process = subprocess.Popen(args, **options)
+        except OSError:
+            if temporary is not None:
+                remove_worker_request(temporary, self.log)
+            if request_path is not None:
+                remove_worker_request(request_path, self.log)
+            raise
+        self.processes[request_path] = process
+        return log_path
+
+    def active(self) -> list[ActiveAgent]:
+        agents = []
+        for path in self.directory.glob("*.json"):
+            try:
+                with path.open("r+b", buffering=0) as handle:
+                    # A new request reserves capacity while the worker is starting.
+                    if not worker_request_expired(handle) or not try_lock_file(handle):
+                        agent, _ = read_worker_request(handle)
+                        agents.append(agent)
+                        continue
+                remove_worker_request(path, self.log)
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                self.log.warn(f"Could not read worker request `{path}`: {exc}")
+        return agents
+
+    def reap_finished(self) -> bool:
+        finished = [path for path, process in self.processes.items() if process.poll() is not None]
+        for path in finished:
+            process = self.processes.pop(path)
+            remove_worker_request(path, self.log)
+            if process.returncode:
+                self.log.warn(f"Agent worker exited with code {process.returncode}. See `{path.with_suffix('.log')}`.")
+        return bool(finished)
+
+
+def worker_request_expired(handle) -> bool:
+    return time.time() - os.fstat(handle.fileno()).st_mtime >= WORKER_START_TIMEOUT_SECONDS
+
+
+def read_worker_request(handle) -> tuple[ActiveAgent, dict]:
+    handle.seek(1)
+    request = json.load(handle)
+    agent = ActiveAgent(request["task_path"], request["repo_path"], AgentKind(request["agent_kind"]))
+    return agent, request["settings"]
+
+
+def remove_worker_request(path: Path, log: LogSink) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as exc:
+        log.warn(f"Could not remove worker request `{path}`: {exc}")
+
+
 class TaskOrchestrator:
-    def __init__(self, settings: OrchestratorSettings) -> None:
+    def __init__(self, settings: OrchestratorSettings, *, log: LogSink | None = None) -> None:
         self.settings = settings
         self.paths = BoardPaths(settings.root_path)
-        self.log = LogSink(os.path.join(self.paths.logs_root, "runner.log"))
+        self.log = log or LogSink(os.path.join(self.paths.logs_root, "runner.log"))
         self.notifications = NotificationService(self.log)
         self.workspace_mover = WorkspaceMoveBridge(self.paths.root, self.log)
-        self.active_agents: dict[str, ActiveAgent] = {}
-        self.active_agents_lock = threading.Lock()
+        self.workers = AgentWorkers(self.paths.logs_root, self.log)
         self.status_server = RunnerStatusServer(
-            self.paths.root, self.paths.tasks_root, self.log, self._active_count
+            self.paths.root, self.paths.tasks_root, self.log, self._active_count, self._p2p_status
         )
         self.reconcile_lock = threading.Lock()
+        # Card moves by the dispatcher and by P2P clients are serialized through this lock.
+        self.board_lock = threading.RLock()
+        self.reconcile_requested = threading.Event()
+        self.p2p: P2PService | None = None
         self.stop_event = RunnerShutdown()
-        self.signal_event = threading.Event()
         self.last_repository_sweep = 0.0
         self.requeued_done_comment_fingerprints: dict[str, str] = {}
         self.agent_resolver = AgentResolver(settings, self.log)
-        self.agent_threads: list[threading.Thread] = []
 
     def run(self) -> None:
         # Keep the file in place. Unlinking it could let another runner lock a different inode.
         with open(os.path.join(self.paths.logs_root, "runner.lock"), "a+b") as lock:
-            try:
-                if IS_WINDOWS:
-                    import msvcrt
-                    lock.seek(0)
-                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-                else:
-                    import fcntl
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError as exc:
-                if exc.errno not in (errno.EACCES, errno.EAGAIN):
-                    raise
+            if not try_lock_file(lock):
                 self.log.warn(f"Another runner owns {self.paths.root}; exiting.")
                 return
             self._run_board()
@@ -575,50 +727,71 @@ class TaskOrchestrator:
                     )
                 )
             self.log.info(f"Max agents: {self.settings.max_agents}")
+            active_tasks = {normalize_path(agent.task_path) for agent in self.workers.active()}
             for existing_task in self.enumerate_step_tasks(TaskStep.DOING):
-                self.log.warn(
-                    f"Already in doing at startup: {existing_task}. "
-                    "If its agent has stopped, return the card to backlog to resume."
-                )
+                if normalize_path(existing_task) not in active_tasks:
+                    self.log.warn(
+                        f"Already in doing at startup: {existing_task}. "
+                        "If its agent has stopped, return the card to backlog to resume."
+                    )
 
             if self.settings.run_once:
                 self.reconcile()
+                while self.workers.processes and not self.stop_event.is_set():
+                    self.workers.reap_finished()
+                    if self.workers.processes:
+                        time.sleep(0.2)
                 return
 
-            self.signal_scan()
+            self.p2p = P2PService(self.settings, self.create_board_service(), self.log)
+            self.p2p.start()
             self.log.info("Watching for task and project map changes. Press Ctrl+C to stop.")
             self.scan_loop()
         finally:
-            self._join_agent_threads()
-            self.status_server.stop()
-            signal.signal(signal.SIGINT, previous_sigint)
-            if previous_sigterm is not None and hasattr(signal, "SIGTERM"):
-                signal.signal(signal.SIGTERM, previous_sigterm)
+            try:
+                if self.stop_event.is_set() and self._active_count():
+                    self.log.info("Runner stopped. Active agents will finish in the background.")
+            finally:
+                if self.p2p is not None:
+                    self.p2p.stop()
+                self.status_server.stop()
+                signal.signal(signal.SIGINT, previous_sigint)
+                if previous_sigterm is not None and hasattr(signal, "SIGTERM"):
+                    signal.signal(signal.SIGTERM, previous_sigterm)
 
-    def _handle_signal(self, signum: int, _frame: object) -> None:
-        self.stop_event.requests += 1
+    def _handle_signal(self, _signum: int, _frame: object) -> None:
+        self.stop_event.requested = True
+
+    def create_board_service(self) -> "KanbanBoardService":
+        return KanbanBoardService(
+            self.paths,
+            self.board_lock,
+            lambda: {normalize_path(agent.task_path) for agent in self.workers.active()},
+            self.workspace_mover.move_file,
+            self.log,
+            self.reconcile_requested.set,
+        )
+
+    def _p2p_status(self) -> dict[str, object] | None:
+        return self.p2p.public_status() if self.p2p is not None else None
 
     def scan_loop(self) -> None:
-        next_scan = time.monotonic() + self.settings.poll_interval_seconds
         while not self.stop_event.is_set():
-            remaining = next_scan - time.monotonic()
-            if remaining > 0 and not self.signal_event.wait(min(remaining, 0.2)):
-                continue
-            self.signal_event.clear()
-            if self.stop_event.is_set():
-                break
             try:
                 self.reconcile()
             except Exception as exc:
                 self.log.error(f"Unexpected scan loop failure: {exc}")
             next_scan = time.monotonic() + self.settings.poll_interval_seconds
-
-    def signal_scan(self) -> None:
-        self.signal_event.set()
+            while not self.stop_event.is_set():
+                remaining = next_scan - time.monotonic()
+                if self.workers.reap_finished() or remaining <= 0 or self.reconcile_requested.is_set():
+                    break
+                time.sleep(min(remaining, 0.2))
 
     def reconcile(self) -> None:
         if not self.reconcile_lock.acquire(blocking=False):
             return
+        self.reconcile_requested.clear()
         try:
             self.ensure_board_scaffold()
             project_map = ProjectMap.load(self.paths.projects_map_path, self.log)
@@ -642,10 +815,12 @@ class TaskOrchestrator:
 
     def dispatch_backlog_card(self, task_path: str, project_map: "ProjectMap") -> None:
         card = TaskCard.load(task_path, TaskStep.BACKLOG, self.paths)
-        if card.repo_path and any(
-            paths_overlap(card.repo_path, active) for active in self.get_active_repository_paths()
-        ):
-            return
+        doing_path = self.task_path_in_step(card, TaskStep.DOING)
+        for agent in self.workers.active():
+            if card.repo_path and paths_overlap(card.repo_path, agent.repo_path):
+                return
+            if path_equals(doing_path, agent.task_path) and not os.path.exists(doing_path):
+                return
         try:
             if self.agent_resolver.should_manage_manually(card):
                 return
@@ -811,7 +986,6 @@ class TaskOrchestrator:
                 continue
             self.requeued_done_comment_fingerprints[normalized_task_path] = comments_fingerprint
             self.log.info(f"Requeued done task because Comments is non-empty: {backlog_path}")
-            self.signal_scan()
 
     def try_load_task_card(self, task_path: str, expected_step: TaskStep) -> "TaskCard | None":
         try:
@@ -861,64 +1035,40 @@ class TaskOrchestrator:
             self.block_task_for_issue(doing_card, str(exc))
             return
 
-        active_agent = ActiveAgent(
-            doing_card.path, repo_path, doing_card.agent_id or "", agent_kind
-        )
-        with self.active_agents_lock:
-            if doing_card.path in self.active_agents:
-                self.log.warn(f"Task is already active, skipping duplicate start: {doing_card.path}")
-                return
-            self.active_agents[doing_card.path] = active_agent
+        active_agent = ActiveAgent(doing_card.path, repo_path, agent_kind)
+        try:
+            log_path = self.workers.start(active_agent, self.settings)
+        except OSError as exc:
+            self.block_task_for_issue(doing_card, f"Could not start the background worker: {exc}")
+            return
+        self.log.info(f"Started {agent_kind.value} in the background for `{doing_path}`. Logging to `{log_path}`.")
+
+    def run_agent(self, agent: ActiveAgent) -> None:
+        agent_kind = agent.agent_kind
+        doing_card = self.try_load_task_card(agent.task_path, TaskStep.DOING)
+        if doing_card is None:
+            return
 
         def record_session(session_id: str) -> None:
             nonlocal doing_card
             if session_id and session_id != doing_card.agent_id:
                 doing_card = doing_card.with_updated_agent_id(session_id, agent_kind)
 
-        def run_agent() -> None:
-            try:
-                if self.stop_event.is_set():
-                    raise ShutdownRequested("shutdown before the agent started")
-                run_mode = AgentRunMode.RESUME if doing_card.agent_id else AgentRunMode.NEW
-                prompt = PromptFactory.build(
-                    self.paths.root, doing_card.path, repo_path, run_mode, agent_kind
-                )
-                runner = AgentRunner.create(agent_kind, self.settings, self.paths, self.log)
-                runner.shutdown = self.stop_event
-                result = runner.run(
-                    doing_card,
-                    repo_path,
-                    prompt,
-                    record_session,
-                )
-                record_session(result.session_id)
-                self.stop_event.check_force()
-                self.handle_agent_completion(doing_card, result, agent_kind)
-            except Exception as exc:
-                if isinstance(exc, ShutdownRequested) or self.stop_event.requests >= 2:
-                    restored = self.move_task(doing_card, TaskStep.BACKLOG)
-                    self.log.info(f"Interrupted task returned to backlog: {restored}")
-                else:
-                    self.log.error(f"Agent failure for `{doing_card.path}`: {exc}")
-                    self.block_task_for_issue(
-                        doing_card,
-                        f"runner.py failure while running {agent_kind.value}: {exc}",
-                    )
-            finally:
-                with self.active_agents_lock:
-                    self.active_agents.pop(doing_card.path, None)
-                self.signal_scan()
-
-        thread = threading.Thread(target=run_agent, name=f"kanban-{agent_kind.value}", daemon=False)
         try:
-            thread.start()
-        except RuntimeError as exc:
-            with self.active_agents_lock:
-                self.active_agents.pop(doing_card.path, None)
-            self.block_task_for_issue(doing_card, f"Could not start worker: {exc}")
-            return
-        self.agent_threads = [worker for worker in self.agent_threads if worker.is_alive()]
-        self.agent_threads.append(thread)
+            run_mode = AgentRunMode.RESUME if doing_card.agent_id else AgentRunMode.NEW
+            prompt = PromptFactory.build(
+                self.paths.root, doing_card.path, agent.repo_path, run_mode, agent_kind
+            )
+            runner = AgentRunner.create(agent_kind, self.settings, self.paths, self.log)
+            result = runner.run(doing_card, agent.repo_path, prompt, record_session)
+            record_session(result.session_id)
+            self.handle_agent_completion(doing_card, result, agent_kind)
+        except Exception as exc:
+            self.log.error(f"Agent failure for `{doing_card.path}`: {exc}")
+            self.block_task_for_issue(
+                doing_card,
+                f"runner.py failure while running {agent_kind.value}: {exc}",
+            )
 
     def ensure_working_repository(
         self, card: "TaskCard", assignment: ProjectAssignment
@@ -1085,17 +1235,20 @@ class TaskOrchestrator:
         if card.step == destination_step:
             return card.path
 
-        source_step_dir = self.paths.step_directories[card.step]
-        relative = os.path.relpath(card.path, source_step_dir)
-        destination_path = os.path.join(self.paths.step_directories[destination_step], relative)
-        os.makedirs(os.path.dirname(destination_path), exist_ok=True)
+        with self.board_lock:
+            destination_path = self.task_path_in_step(card, destination_step)
+            os.makedirs(os.path.dirname(destination_path), exist_ok=True)
 
-        if os.path.exists(destination_path):
-            destination_path = make_unique_file_path(destination_path)
+            if os.path.exists(destination_path):
+                destination_path = make_unique_file_path(destination_path)
 
-        self.workspace_mover.move_file(card.path, destination_path)
+            self.workspace_mover.move_file(card.path, destination_path)
         self.log.info(f"Moved task: {card.path} -> {destination_path}")
         return destination_path
+
+    def task_path_in_step(self, card: "TaskCard", step: TaskStep) -> str:
+        relative = os.path.relpath(card.path, self.paths.step_directories[card.step])
+        return os.path.join(self.paths.step_directories[step], relative)
 
     def enumerate_step_tasks(self, step: TaskStep) -> list[str]:
         root = self.paths.step_directories[step]
@@ -1157,15 +1310,10 @@ class TaskOrchestrator:
         return file_name in {"template.md", "template-human.md"}
 
     def get_active_repository_paths(self) -> set[str]:
-        with self.active_agents_lock:
-            return {
-                normalize_path(agent.repo_path)
-                for agent in self.active_agents.values()
-            }
+        return {normalize_path(agent.repo_path) for agent in self.workers.active()}
 
     def _active_count(self) -> int:
-        with self.active_agents_lock:
-            return len(self.active_agents)
+        return len(self.workers.active())
 
     def enumerate_managed_repositories(self, root: str) -> list[str]:
         if not os.path.isdir(root):
@@ -1195,18 +1343,6 @@ class TaskOrchestrator:
                 except OSError as exc:
                     self.log.warn(f"Skipped managed repository because it is inaccessible: {repo_dir}. {exc}")
         return result
-
-    def _join_agent_threads(self) -> None:
-        announced = 0
-        for thread in list(self.agent_threads):
-            while thread.is_alive():
-                if self.stop_event.requests > announced:
-                    announced = self.stop_event.requests
-                    if announced == 1:
-                        self.log.info("Waiting for active agents. Press Ctrl+C again to stop them and return their cards to backlog.")
-                    else:
-                        self.log.info("Stopping active agents and returning interrupted cards to backlog.")
-                thread.join(timeout=0.2)
 
 
 class WorkspaceMoveBridge:
@@ -1344,12 +1480,14 @@ class RunnerStatusServer:
         kanban_path: str,
         log: LogSink,
         active_agent_count: Callable[[], int],
+        p2p_status: Callable[[], dict[str, object] | None] | None = None,
     ) -> None:
         self.root_path = os.path.abspath(root_path)
         self.normalized_root_path = normalize_path(self.root_path)
         self.kanban_path = os.path.abspath(kanban_path)
         self.log = log
         self.active_agent_count = active_agent_count
+        self.p2p_status = p2p_status
         self.process_id = os.getpid()
         self.started_at_utc = utc_now_iso()
         self.stop_event = threading.Event()
@@ -1454,6 +1592,9 @@ class RunnerStatusServer:
                 "port": self.port,
                 "activeAgentCount": self.active_agent_count(),
             }
+            p2p = self.p2p_status() if self.p2p_status is not None else None
+            if p2p is not None:
+                payload["p2p"] = p2p
             try:
                 client.sendall((json.dumps(payload) + "\n").encode(ENCODING))
             except OSError:
@@ -1594,7 +1735,6 @@ class AgentRunner:
         self.settings = settings
         self.paths = paths
         self.log = log
-        self.shutdown = RunnerShutdown()
 
     @staticmethod
     def create(
@@ -1647,7 +1787,6 @@ class AgentRunner:
         ]
         self.log.info(f"Starting {label}: {' '.join(quote_arg(arg) for arg in log_args)}")
         with owned_agent_process(
-            self.shutdown,
             args,
             cwd=repo_path,
             env={**os.environ, **env_overrides} if env_overrides else None,
@@ -1750,28 +1889,17 @@ class AgentRunner:
                 thread = threading.Thread(target=run_worker, args=(work,), name=f"{label}-{work.__name__}")
                 thread.start()
                 threads.append(thread)
-            while process.poll() is None:
-                self.shutdown.check_force()
-                try:
-                    process.wait(timeout=0.2)
-                except subprocess.TimeoutExpired:
-                    pass
+            process.wait()
         finally:
             discovery_stop.set()
             if process.poll() is None:
                 kill_tree()
             exit_code = process.wait()
-            killed = False
             for thread in threads:
-                while thread.is_alive():
-                    if self.shutdown.requests >= 2 and not killed:
-                        kill_tree()  # A descendant can hold a pipe after the leader has exited.
-                        killed = True
-                    thread.join(timeout=0.2)
+                thread.join()
             for stream in (process.stdin, process.stdout, process.stderr):
                 if stream is not None and not stream.closed:
                     stream.close()
-        self.shutdown.check_force()
         if worker_errors:
             raise worker_errors[0]
 
@@ -1932,7 +2060,7 @@ class OpencodeRunner(AgentRunner):
         model_spec = card.model_spec or (
             None if card.agent_id else self.settings.default_models.get(AgentKind.OPENCODE)
         )
-        sessions = OpencodeSessions(executable, self.shutdown)
+        sessions = OpencodeSessions(executable)
         existing_session_ids = sessions.session_ids_for_workdir(repo_path) if not card.agent_id else set()
         prompt_file = os.path.join(
             repo_path, f".kanban-runner-prompt-{hash_path(card.path)}.md"
@@ -2141,7 +2269,6 @@ class DeepSeekRunner(AgentRunner):
             env.update(env_overrides)
 
         turn = DeepCodeTurn(repo_path, initial_session_id, resumed=True) if initial_session_id else None
-        self.shutdown.check_force()
         process = PtyProcess.spawn(args, cwd=repo_path, env=env, dimensions=(40, 140))
         stdout_lines: deque[str] = deque(maxlen=OUTPUT_TAIL_LINES)
         stderr_lines: deque[str] = deque(maxlen=OUTPUT_TAIL_LINES)
@@ -2197,8 +2324,6 @@ class DeepSeekRunner(AgentRunner):
                         turn = DeepCodeTurn(repo_path, session_id, resumed=False)
                         if on_session_started:
                             on_session_started(session_id)
-                if self.shutdown.requests >= 2:
-                    break
                 if turn:
                     turn.poll()
                     final_message = turn.record_reply or turn.index_reply
@@ -2235,14 +2360,7 @@ class DeepSeekRunner(AgentRunner):
         finally:
             if process.isalive():
                 try:
-                    if self.shutdown.requests >= 2:
-                        try:
-                            terminate_process_tree(process.pid)
-                        finally:
-                            if process.isalive():
-                                process.terminate(force=True)
-                    else:
-                        process.terminate(force=True)
+                    process.terminate(force=True)
                     terminated_for_completion = completed
                 except Exception as exc:
                     stderr_lines.append(f"Failed to terminate Deep Code PTY: {exc}")
@@ -2261,7 +2379,6 @@ class DeepSeekRunner(AgentRunner):
                 except Exception:
                     exit_code = 0 if completed_with_status else 1
         output_thread.join(timeout=2)
-        self.shutdown.check_force()
 
         stdout_tail = list(stdout_lines)
         stderr_tail = list(stderr_lines)
@@ -2353,7 +2470,9 @@ class NotificationService:
 
     @staticmethod
     def _run_notification_process(args: list[str], tool_name: str, task_path: str) -> None:
-        process = subprocess.run(args, text=True, capture_output=True, timeout=10)
+        process = subprocess.run(
+            args, text=True, capture_output=True, timeout=10, creationflags=WINDOWS_BACKGROUND_FLAGS
+        )
         if process.returncode != 0:
             raise RuntimeError(
                 f"{tool_name} exited with code {process.returncode} for `{task_path}`: {process.stderr}"
@@ -2680,7 +2799,7 @@ class GitCli:
             command,
             env=git_env,
             start_new_session=not IS_WINDOWS,
-            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if IS_WINDOWS else 0,
+            creationflags=WINDOWS_BACKGROUND_FLAGS,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
@@ -2859,7 +2978,7 @@ class BoardTemplates:
 
     @staticmethod
     def default_gitignore_template() -> str:
-        return "projects/\ncache/\ntrash/\nlogs/\n"
+        return "projects/\ncache/\ntrash/\nlogs/\n.kanban-p2p/\n"
 
     @staticmethod
     def default_context_template() -> str:
@@ -3183,9 +3302,8 @@ class DeepCodeTurn:
 
 
 class OpencodeSessions:
-    def __init__(self, executable: str, shutdown: RunnerShutdown) -> None:
+    def __init__(self, executable: str) -> None:
         self.executable = executable
-        self.shutdown = shutdown
 
     def session_ids_for_workdir(self, workdir: str) -> set[str]:
         normalized_workdir = normalize_path(workdir)
@@ -3232,26 +3350,15 @@ class OpencodeSessions:
         return [parsed] if isinstance(parsed, dict) else []
 
     def _query(self, args: list[str], timeout: float) -> object:
-        deadline = time.monotonic() + timeout
         try:
             with owned_agent_process(
-                self.shutdown, [self.executable, *args], stdin=subprocess.DEVNULL,
+                [self.executable, *args], stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
                 encoding=ENCODING, errors="replace",
-            ) as (process, kill_tree):
-                while True:
-                    self.shutdown.check_force()
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        kill_tree()
-                        return None
-                    try:
-                        output, _ = process.communicate(timeout=min(remaining, 0.2))
-                        break
-                    except subprocess.TimeoutExpired:
-                        continue
+            ) as (process, _kill_tree):
+                output, _ = process.communicate(timeout=timeout)
                 return parse_first_json_value(output) if not process.returncode and output.strip() else None
-        except OSError:
+        except (OSError, subprocess.TimeoutExpired):
             return None
 
 
@@ -4629,6 +4736,7 @@ def terminate_process_tree(process_id: int, *, force: bool = True) -> None:
             errors="replace",
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            creationflags=WINDOWS_BACKGROUND_FLAGS,
         )
         return
     try:
@@ -4799,7 +4907,2208 @@ def apple_script_string(value: str) -> str:
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
+# Mobile access over libp2p. docs/p2p.md is the contract for everything in this section.
+
+P2P_STATE_DIRECTORY = ".kanban-p2p"
+P2P_RPC_PROTOCOL = "/ai-kanban/rpc/1.0.0"
+P2P_HOP_PROTOCOL = "/libp2p/circuit/relay/0.2.0/hop"
+P2P_PROTOCOL_VERSION = 1
+P2P_MAX_MESSAGE_BYTES = 8 * 1024 * 1024
+P2P_KEY_CHECK_SECONDS = 2.0
+P2P_BOARD_POLL_SECONDS = 0.5
+P2P_RELAY_CHECK_SECONDS = 2.0
+P2P_RELAY_DIAL_TIMEOUT_SECONDS = 20.0
+P2P_RELAY_REQUEST_TIMEOUT_SECONDS = 15.0
+P2P_MAX_BACKOFF_SECONDS = 60.0
+P2P_MAX_REFRESH_SECONDS = 15 * 60
+P2P_DEFAULT_LOG_BYTES = 65536
+P2P_CLIENT_PROBE_SECONDS = 15.0
+P2P_CLIENT_PROBE_TIMEOUT_SECONDS = 10.0
+P2P_PING_PROTOCOL = "/ipfs/ping/1.0.0"
+P2P_INSTALL_HINT = "pip install libp2p"
+P2P_HOP_STATUS_OK = 100
+P2P_HOP_STATUS_NAMES = {
+    100: "OK",
+    200: "RESERVATION_REFUSED",
+    201: "RESOURCE_LIMIT_EXCEEDED",
+    202: "PERMISSION_DENIED",
+    203: "CONNECTION_FAILED",
+    204: "NO_RESERVATION",
+    400: "MALFORMED_MESSAGE",
+    401: "UNEXPECTED_MESSAGE",
+}
+BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+ED25519_P = 2**255 - 19
+ED25519_D = -121665 * pow(121666, ED25519_P - 2, ED25519_P) % ED25519_P
+ED25519_BASE = (
+    15112221349535400772501151409588531511454012693041857206046113283949847762202,
+    46316835694926478169428394003475163141307993866256225615783033603165251855960,
+)
+DEFAULT_CARD_TITLE = "New ticket"
+TOP_CARDS_CONFIG_KEYS = ["top", "topCards", "topItems", "pinned", "pinnedCards"]
+IGNORED_FOLDERS_CONFIG_KEYS = [
+    "ignoreFolders", "ignoredFolders", "ignoreDirs", "ignoredDirs", "excludeFolders",
+    "excludedFolders", "excludeDirs", "excludedDirs", "ignore", "exclude",
+]
+DEFAULT_WORKFLOW_COLUMN_ORDER = {"new": 1, "backlog": 2, "doing": 3, "blocked": 4, "done": 5, "confirmed": 6}
+
+
+def base58_encode(data: bytes) -> str:
+    number = int.from_bytes(data, "big")
+    encoded = ""
+    while number:
+        number, remainder = divmod(number, 58)
+        encoded = BASE58_ALPHABET[remainder] + encoded
+    return "1" * (len(data) - len(data.lstrip(b"\0"))) + encoded
+
+
+def _ed25519_add(left: tuple[int, int, int, int], right: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    p = ED25519_P
+    x1, y1, z1, t1 = left
+    x2, y2, z2, t2 = right
+    a = (y1 - x1) * (y2 - x2) % p
+    b = (y1 + x1) * (y2 + x2) % p
+    c = 2 * t1 * t2 * ED25519_D % p
+    d = 2 * z1 * z2 % p
+    e, f, g, h = b - a, d - c, d + c, b + a
+    return e * f % p, g * h % p, f * g % p, e * h % p
+
+
+def ed25519_public_key(seed: bytes) -> bytes:
+    """Derive the RFC 8032 public key so key files work without the libp2p package."""
+    if len(seed) != 32:
+        raise ValueError("An Ed25519 seed must be 32 bytes.")
+    digest = hashlib.sha512(seed).digest()
+    scalar = int.from_bytes(digest[:32], "little") & ((1 << 254) - 8) | (1 << 254)
+    gx, gy = ED25519_BASE
+    point = (gx, gy, 1, gx * gy % ED25519_P)
+    result = (0, 1, 1, 0)
+    while scalar:
+        if scalar & 1:
+            result = _ed25519_add(result, point)
+        point = _ed25519_add(point, point)
+        scalar >>= 1
+    z_inverse = pow(result[2], ED25519_P - 2, ED25519_P)
+    x = result[0] * z_inverse % ED25519_P
+    y = result[1] * z_inverse % ED25519_P
+    return (y | ((x & 1) << 255)).to_bytes(32, "little")
+
+
+def encode_uvarint(value: int) -> bytes:
+    if value < 0:
+        raise ValueError("uvarint values must not be negative")
+    output = bytearray()
+    while True:
+        byte = value & 0x7F
+        value >>= 7
+        if value:
+            output.append(byte | 0x80)
+        else:
+            output.append(byte)
+            return bytes(output)
+
+
+def decode_uvarint(data: bytes | bytearray, offset: int = 0) -> tuple[int, int] | None:
+    """Return (value, bytes used), or None when the varint is still incomplete."""
+    value = 0
+    for index in range(10):
+        if offset + index >= len(data):
+            return None
+        byte = data[offset + index]
+        value |= (byte & 0x7F) << (7 * index)
+        if not byte & 0x80:
+            return value, index + 1
+    raise ValueError("uvarint is longer than 10 bytes")
+
+
+def read_protobuf_fields(data: bytes) -> dict[int, list[int | bytes]]:
+    fields: dict[int, list[int | bytes]] = {}
+    offset = 0
+    while offset < len(data):
+        parsed = decode_uvarint(data, offset)
+        if parsed is None:
+            raise ValueError("truncated protobuf field tag")
+        tag, used = parsed
+        offset += used
+        number, wire_type = tag >> 3, tag & 7
+        if wire_type == 0:
+            parsed = decode_uvarint(data, offset)
+            if parsed is None:
+                raise ValueError("truncated protobuf varint")
+            value, used = parsed
+            offset += used
+            fields.setdefault(number, []).append(value)
+        elif wire_type == 2:
+            parsed = decode_uvarint(data, offset)
+            if parsed is None:
+                raise ValueError("truncated protobuf length")
+            length, used = parsed
+            offset += used
+            if offset + length > len(data):
+                raise ValueError("truncated protobuf bytes")
+            fields.setdefault(number, []).append(bytes(data[offset:offset + length]))
+            offset += length
+        else:
+            raise ValueError(f"unsupported protobuf wire type {wire_type}")
+    return fields
+
+
+def encode_ed25519_private_key(seed: bytes) -> bytes:
+    """libp2p protobuf PrivateKey{Type=Ed25519, Data=seed || public key}."""
+    payload = seed + ed25519_public_key(seed)
+    return b"\x08\x01\x12" + encode_uvarint(len(payload)) + payload
+
+
+def decode_ed25519_private_key(data: bytes) -> bytes:
+    """Return the 32-byte seed of a libp2p protobuf Ed25519 PrivateKey."""
+    fields = read_protobuf_fields(data)
+    if fields.get(1) != [1]:
+        raise ValueError("not an Ed25519 libp2p private key")
+    payloads = fields.get(2) or []
+    payload = payloads[-1] if payloads else b""
+    if not isinstance(payload, bytes) or len(payload) not in {32, 64}:
+        raise ValueError("Ed25519 private key data must be 32 or 64 bytes")
+    seed = payload[:32]
+    if len(payload) == 64 and payload[32:] != ed25519_public_key(seed):
+        raise ValueError("Ed25519 private key public half does not match its seed")
+    return seed
+
+
+def ed25519_peer_id(public_key: bytes) -> str:
+    public_proto = b"\x08\x01\x12" + encode_uvarint(len(public_key)) + public_key
+    return base58_encode(b"\x00" + encode_uvarint(len(public_proto)) + public_proto)
+
+
+def base64url_no_padding(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
+
+
+def p2p_circuit_address(relay_address: str, peer_id: str) -> str:
+    return f"{relay_address.rstrip('/')}/p2p-circuit/p2p/{peer_id}"
+
+
+def relay_peer_id(relay_address: str) -> str | None:
+    if not relay_address.startswith("/"):
+        return None
+    match = re.search(r"/(?:p2p|ipfs)/([1-9A-HJ-NP-Za-km-z]+)/?$", relay_address)
+    return match.group(1) if match else None
+
+
+def build_pairing_uri(board_name: str, peer_id: str, circuit_addrs: Sequence[str], client_key: bytes) -> str:
+    def encode(value: str) -> str:
+        return quote(value, safe="")
+
+    parts = ["v=1", f"n={encode(board_name)}", f"p={encode(peer_id)}"]
+    parts.extend(f"a={encode(address)}" for address in circuit_addrs)
+    parts.append(f"k={encode(base64url_no_padding(client_key))}")
+    return "aikanban://pair?" + "&".join(parts)
+
+
+class RpcError(Exception):
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+class RpcFrameError(ValueError):
+    pass
+
+
+def encode_rpc_frame(message: object) -> bytes:
+    payload = json.dumps(message, ensure_ascii=False, separators=(",", ":")).encode(ENCODING)
+    if len(payload) > P2P_MAX_MESSAGE_BYTES:
+        raise RpcFrameError(f"RPC message is {len(payload)} bytes; the limit is {P2P_MAX_MESSAGE_BYTES}")
+    return encode_uvarint(len(payload)) + payload
+
+
+class RpcFrameDecoder:
+    """Split an RPC byte stream into varint-length-prefixed JSON messages."""
+
+    def __init__(self, max_bytes: int = P2P_MAX_MESSAGE_BYTES) -> None:
+        self.max_bytes = max_bytes
+        self.buffer = bytearray()
+
+    def feed(self, data: bytes) -> list[object]:
+        self.buffer.extend(data)
+        messages: list[object] = []
+        while True:
+            try:
+                header = decode_uvarint(self.buffer)
+            except ValueError as exc:
+                raise RpcFrameError(str(exc)) from exc
+            if header is None:
+                return messages
+            size, used = header
+            if size > self.max_bytes:
+                raise RpcFrameError(f"RPC message is {size} bytes; the limit is {self.max_bytes}")
+            if len(self.buffer) < used + size:
+                return messages
+            payload = bytes(self.buffer[used:used + size])
+            del self.buffer[:used + size]
+            try:
+                messages.append(json.loads(payload.decode(ENCODING)))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise RpcFrameError(f"RPC message is not UTF-8 JSON: {exc}") from exc
+
+
+class P2PKeyStore:
+    """runner.key, client.key, and pairing.json under <root>/.kanban-p2p/."""
+
+    def __init__(self, directory: str) -> None:
+        self.directory = directory
+        self.runner_key_path = os.path.join(directory, "runner.key")
+        self.client_key_path = os.path.join(directory, "client.key")
+        self.pairing_path = os.path.join(directory, "pairing.json")
+        self.runner_seed: bytes | None = None
+        self.client_seed: bytes | None = None
+        self.client_signature: tuple[int, int] | None = None
+
+    @property
+    def runner_peer_id(self) -> str | None:
+        return ed25519_peer_id(ed25519_public_key(self.runner_seed)) if self.runner_seed else None
+
+    @property
+    def client_peer_id(self) -> str | None:
+        return ed25519_peer_id(ed25519_public_key(self.client_seed)) if self.client_seed else None
+
+    @property
+    def client_key_bytes(self) -> bytes | None:
+        return encode_ed25519_private_key(self.client_seed) if self.client_seed else None
+
+    def load(self) -> None:
+        os.makedirs(self.directory, exist_ok=True)
+        self.runner_seed = self._load_or_create(self.runner_key_path)
+        self.client_seed = self._load_or_create(self.client_key_path)
+        self.client_signature = self._signature(self.client_key_path)
+
+    def refresh_client(self) -> str | None:
+        """Reload or recreate client.key after it changed. Returns the previous client peer id."""
+        signature = self._signature(self.client_key_path)
+        if signature is not None and signature == self.client_signature:
+            return None
+        previous = self.client_peer_id
+        seed = self._load_or_create(self.client_key_path)
+        self.client_signature = self._signature(self.client_key_path)
+        if seed == self.client_seed:
+            return None
+        self.client_seed = seed
+        return previous
+
+    @staticmethod
+    def _signature(path: str) -> tuple[int, int] | None:
+        try:
+            info = os.stat(path)
+        except FileNotFoundError:
+            return None
+        return info.st_mtime_ns, info.st_size
+
+    @staticmethod
+    def _load_or_create(path: str) -> bytes:
+        try:
+            with open(path, "rb") as handle:
+                data = handle.read()
+        except FileNotFoundError:
+            seed = os.urandom(32)
+            try:
+                descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+            except FileExistsError:
+                with open(path, "rb") as handle:
+                    return decode_ed25519_private_key(handle.read())
+            with os.fdopen(descriptor, "wb") as handle:
+                handle.write(encode_ed25519_private_key(seed))
+            if not IS_WINDOWS:
+                os.chmod(path, 0o600)
+            return seed
+        try:
+            return decode_ed25519_private_key(data)
+        except ValueError as exc:
+            raise ValueError(f"{path}: {exc}") from exc
+
+
+def ensure_gitignore_entry(path: str, entry: str) -> bool:
+    """Add entry to a runner-managed .gitignore that does not list it yet."""
+    try:
+        content = read_text(path)
+    except FileNotFoundError:
+        return False
+    lines = {line.strip() for line in content.splitlines()}
+    managed = {"projects/", "logs/"}.issubset(lines)
+    if not managed or entry in lines or entry.rstrip("/") in lines:
+        return False
+    newline = "\r\n" if "\r\n" in content else "\n"
+    separator = "" if not content or content.endswith(("\n", "\r")) else newline
+    with open(path, "a", encoding=ENCODING, newline="") as handle:
+        handle.write(f"{separator}{entry}{newline}")
+    return True
+
+
+class YamlSubsetError(ValueError):
+    pass
+
+
+YAML_TRUE = {"true", "True", "TRUE"}
+YAML_FALSE = {"false", "False", "FALSE"}
+YAML_NULL = {"", "~", "null", "Null", "NULL"}
+YAML_INT = re.compile(r"[-+]?[0-9]+")
+YAML_FLOAT = re.compile(r"[-+]?(?:\.[0-9]+|[0-9]+(?:\.[0-9]*)?)(?:[eE][-+]?[0-9]+)?")
+YAML_SPECIAL_FLOAT = re.compile(r"[-+]?\.(?:inf|Inf|INF)|\.(?:nan|NaN|NAN)")
+YAML_DOUBLE_ESCAPES = {
+    "0": "\0", "a": "\a", "b": "\b", "t": "\t", "\t": "\t", "n": "\n", "v": "\v", "f": "\f", "r": "\r",
+    "e": "\x1b", " ": " ", '"': '"', "/": "/", "\\": "\\", "N": "\x85", "_": "\xa0", "L": " ",
+    "P": " ",
+}
+
+
+def yaml_resolve_plain(text: str) -> object:
+    if text in YAML_NULL:
+        return None
+    if text in YAML_TRUE:
+        return True
+    if text in YAML_FALSE:
+        return False
+    if YAML_INT.fullmatch(text):
+        return int(text)
+    if re.fullmatch(r"0o[0-7]+", text):
+        return int(text[2:], 8)
+    if re.fullmatch(r"0x[0-9a-fA-F]+", text):
+        return int(text[2:], 16)
+    if YAML_FLOAT.fullmatch(text):
+        return float(text)
+    if YAML_SPECIAL_FLOAT.fullmatch(text):
+        lowered = text.lower()
+        return float("nan") if "nan" in lowered else float(lowered.replace(".", ""))
+    return text
+
+
+def parse_yaml_subset(text: str) -> object:
+    """Parse the block YAML subset that .kanban files use; raise YamlSubsetError otherwise."""
+    lines: list[tuple[int, str]] = []
+    for raw_line in text.lstrip("﻿").replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        line = strip_yaml_comment(raw_line).rstrip()
+        content = line.lstrip(" ")
+        if not content:
+            continue
+        if content.startswith("\t"):
+            raise YamlSubsetError("tabs are not allowed in YAML indentation")
+        if content in {"---", "..."} and len(line) == len(content):
+            if lines:
+                raise YamlSubsetError("multiple YAML documents are not supported")
+            continue
+        lines.append((len(line) - len(content), content))
+    if not lines:
+        return None
+    value, index = _yaml_block(lines, 0, lines[0][0])
+    if index != len(lines):
+        raise YamlSubsetError(f"unexpected YAML content: {lines[index][1]!r}")
+    return value
+
+
+def _yaml_is_sequence_item(text: str) -> bool:
+    return text == "-" or text.startswith("- ")
+
+
+def _yaml_block(lines: list[tuple[int, str]], index: int, indent: int) -> tuple[object, int]:
+    if _yaml_is_sequence_item(lines[index][1]):
+        return _yaml_sequence(lines, index, indent)
+    return _yaml_mapping(lines, index, indent)
+
+
+def _yaml_sequence(lines: list[tuple[int, str]], index: int, indent: int) -> tuple[list[object], int]:
+    items: list[object] = []
+    while index < len(lines) and lines[index][0] == indent and _yaml_is_sequence_item(lines[index][1]):
+        text = lines[index][1]
+        rest = text[1:].lstrip(" ")
+        if not rest:
+            index += 1
+            if index < len(lines) and lines[index][0] > indent:
+                value, index = _yaml_block(lines, index, lines[index][0])
+            else:
+                value = None
+        elif _yaml_is_sequence_item(rest) or _yaml_split_key(rest) is not None:
+            lines[index] = (indent + len(text) - len(rest), rest)
+            value, index = _yaml_block(lines, index, lines[index][0])
+        else:
+            value = _yaml_scalar(rest)
+            index += 1
+            if index < len(lines) and lines[index][0] > indent:
+                raise YamlSubsetError("multi-line scalars are not supported")
+        items.append(value)
+    if index < len(lines) and lines[index][0] > indent:
+        raise YamlSubsetError(f"bad indentation near {lines[index][1]!r}")
+    return items, index
+
+
+def _yaml_mapping(lines: list[tuple[int, str]], index: int, indent: int) -> tuple[dict[str, object], int]:
+    result: dict[str, object] = {}
+    while index < len(lines) and lines[index][0] == indent:
+        text = lines[index][1]
+        split = _yaml_split_key(text)
+        if split is None:
+            raise YamlSubsetError(f"expected a mapping entry, found {text!r}")
+        key, rest = split
+        index += 1
+        if rest:
+            value = _yaml_scalar(rest)
+            if index < len(lines) and lines[index][0] > indent:
+                raise YamlSubsetError("multi-line scalars are not supported")
+        elif index < len(lines) and lines[index][0] > indent:
+            value, index = _yaml_block(lines, index, lines[index][0])
+        elif index < len(lines) and lines[index][0] == indent and _yaml_is_sequence_item(lines[index][1]):
+            value, index = _yaml_sequence(lines, index, indent)
+        else:
+            value = None
+        if key in result:
+            raise YamlSubsetError(f"duplicate YAML key {key!r}")
+        result[key] = value
+    if index < len(lines) and lines[index][0] > indent:
+        raise YamlSubsetError(f"bad indentation near {lines[index][1]!r}")
+    return result, index
+
+
+def _yaml_split_key(text: str) -> tuple[str, str] | None:
+    if text[0] in "\"'":
+        key, end = _yaml_quoted(text, 0)
+        rest = text[end:].lstrip(" ")
+        if not rest.startswith(":") or (len(rest) > 1 and rest[1] != " "):
+            return None
+        return key, rest[1:].strip()
+    if text[0] in "?[]{}&*!|>%@`,#" or _yaml_is_sequence_item(text):
+        return None
+    match = re.search(r":(?: |$)", text)
+    if not match:
+        return None
+    key = text[:match.start()].rstrip()
+    if not key:
+        return None
+    return yaml_key_string(yaml_resolve_plain(key)), text[match.end():].strip()
+
+
+def yaml_key_string(value: object) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value)
+
+
+def _yaml_quoted(text: str, start: int) -> tuple[str, int]:
+    quote_char = text[start]
+    index = start + 1
+    output: list[str] = []
+    while index < len(text):
+        char = text[index]
+        if quote_char == "'":
+            if char == "'":
+                if index + 1 < len(text) and text[index + 1] == "'":
+                    output.append("'")
+                    index += 2
+                    continue
+                return "".join(output), index + 1
+            output.append(char)
+            index += 1
+            continue
+        if char == '"':
+            return "".join(output), index + 1
+        if char == "\\":
+            if index + 1 >= len(text):
+                break
+            escape = text[index + 1]
+            if escape in YAML_DOUBLE_ESCAPES:
+                output.append(YAML_DOUBLE_ESCAPES[escape])
+                index += 2
+                continue
+            width = {"x": 2, "u": 4, "U": 8}.get(escape)
+            digits = text[index + 2:index + 2 + width] if width else ""
+            if not width or len(digits) != width or not re.fullmatch(r"[0-9a-fA-F]+", digits):
+                raise YamlSubsetError(f"unsupported escape \\{escape}")
+            output.append(chr(int(digits, 16)))
+            index += 2 + width
+            continue
+        output.append(char)
+        index += 1
+    raise YamlSubsetError("unterminated quoted scalar")
+
+
+def _yaml_scalar(text: str) -> object:
+    if text[0] in "\"'":
+        value, end = _yaml_quoted(text, 0)
+        if text[end:].strip():
+            raise YamlSubsetError(f"unexpected text after quoted scalar: {text!r}")
+        return value
+    if text[0] in "[{":
+        value, end = _yaml_flow(text, 0)
+        if text[end:].strip():
+            raise YamlSubsetError(f"unexpected text after flow collection: {text!r}")
+        return value
+    if text[0] in "&*!|>%@`" or re.search(r":(?: |$)", text):
+        raise YamlSubsetError(f"unsupported YAML syntax: {text!r}")
+    return yaml_resolve_plain(text)
+
+
+def _yaml_flow(text: str, index: int) -> tuple[object, int]:
+    def skip(position: int) -> int:
+        while position < len(text) and text[position] == " ":
+            position += 1
+        return position
+
+    def scalar(position: int, terminators: str) -> tuple[object, int]:
+        position = skip(position)
+        if position < len(text) and text[position] in "\"'":
+            value, position = _yaml_quoted(text, position)
+            return value, skip(position)
+        if position < len(text) and text[position] in "[{":
+            value, position = _yaml_flow(text, position)
+            return value, skip(position)
+        start = position
+        while position < len(text) and text[position] not in terminators:
+            if text[position] == ":" and ":" in terminators and (
+                position + 1 == len(text) or text[position + 1] in " ,]}"
+            ):
+                break
+            position += 1
+        return yaml_resolve_plain(text[start:position].strip()), position
+
+    closing = "]" if text[index] == "[" else "}"
+    index = skip(index + 1)
+    if closing == "]":
+        items: list[object] = []
+        while True:
+            if index < len(text) and text[index] == "]":
+                return items, index + 1
+            value, index = scalar(index, ",]")
+            items.append(value)
+            if index < len(text) and text[index] == ",":
+                index = skip(index + 1)
+                continue
+            if index < len(text) and text[index] == "]":
+                return items, index + 1
+            raise YamlSubsetError("unterminated flow sequence")
+    mapping: dict[str, object] = {}
+    while True:
+        if index < len(text) and text[index] == "}":
+            return mapping, index + 1
+        key, index = scalar(index, ",}:")
+        value: object = None
+        if index < len(text) and text[index] == ":":
+            value, index = scalar(index + 1, ",}")
+        mapping[yaml_key_string(key)] = value
+        if index < len(text) and text[index] == ",":
+            index = skip(index + 1)
+            continue
+        if index < len(text) and text[index] == "}":
+            return mapping, index + 1
+        raise YamlSubsetError("unterminated flow mapping")
+
+
+def yaml_format_string(value: str) -> str:
+    """Quote a string the way the extension's yaml package (v2 defaults) does."""
+    needs_quotes = (
+        not value
+        or re.search(r"^[\n\t ,\[\]{}#&*!|>'\"%@`]|^[?-]$|^[?-][ \t]|[\n:][ \t]|[ \t]\n|[\n\t ]#|[\n\t :]$", value)
+        or value.startswith(("---", "..."))
+        or not isinstance(yaml_resolve_plain(value), str)
+        or any(ord(char) < 32 and char not in "\t" for char in value)
+    )
+    if not needs_quotes:
+        return value
+    if '"' in value and "'" not in value and "\n" not in value:
+        return "'" + value + "'"
+    escaped = json.dumps(value, ensure_ascii=False)[1:-1]
+    return f'"{escaped}"'
+
+
+def yaml_format_inline(value: object) -> str:
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if value != value:
+            return ".nan"
+        if value in {float("inf"), float("-inf")}:
+            return ".inf" if value > 0 else "-.inf"
+        return str(int(value)) if value.is_integer() and abs(value) < 1e21 else repr(value)
+    if isinstance(value, dict):
+        return "{}"
+    if isinstance(value, list):
+        return "[]"
+    return yaml_format_string(str(value))
+
+
+def _yaml_emit(value: object, indent: int, lines: list[str]) -> None:
+    pad = " " * indent
+    if isinstance(value, dict):
+        for key, item in value.items():
+            prefix = f"{pad}{yaml_format_string(yaml_key_string(key))}:"
+            if isinstance(item, (dict, list)) and item:
+                lines.append(prefix)
+                _yaml_emit(item, indent + 2, lines)
+            else:
+                lines.append(f"{prefix} {yaml_format_inline(item)}")
+        return
+    for item in value if isinstance(value, list) else [value]:
+        if isinstance(item, (dict, list)) and item:
+            nested: list[str] = []
+            _yaml_emit(item, indent + 2, nested)
+            lines.append(f"{pad}- {nested[0][indent + 2:]}")
+            lines.extend(nested[1:])
+        else:
+            lines.append(f"{pad}- {yaml_format_inline(item)}")
+
+
+def dump_yaml_subset(value: object) -> str:
+    if isinstance(value, (dict, list)) and value:
+        lines: list[str] = []
+        _yaml_emit(value, 0, lines)
+        return "\n".join(lines) + "\n"
+    return yaml_format_inline(value) + "\n"
+
+
+@dataclass
+class BoardFolderConfig:
+    id: str
+    title: str
+    order: int
+    raw_value: object
+    priorities: list[str]
+
+
+@dataclass
+class BoardConfigData:
+    data: dict[str, object]
+    folders: list[BoardFolderConfig]
+    folder_map: dict[str, BoardFolderConfig]
+    ignored_folders: set[str]
+    top_cards: set[str]
+    source_text: str
+    valid: bool
+
+    def is_ignored(self, folder_id: str) -> bool:
+        return folder_id.strip().lower() in self.ignored_folders
+
+    def is_top(self, column_id: str, file_name: str) -> bool:
+        expected = card_top_key(column_id, file_name).lower()
+        legacy = normalize_top_card_key(file_name).lower()
+        for key in self.top_cards:
+            normalized = normalize_top_card_key(key).lower()
+            if normalized == expected or ("/" not in normalized and normalized == legacy):
+                return True
+        return False
+
+
+def _config_string(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    return value.strip() or None
+
+
+def _config_string_list(value: object) -> list[str]:
+    if isinstance(value, str):
+        return [value.strip()] if value.strip() else []
+    if not isinstance(value, list):
+        return []
+    return [item for item in (_config_string(entry) for entry in value) if item]
+
+
+def _folder_priorities(value: object) -> list[str]:
+    if not isinstance(value, dict):
+        return []
+    raw = value.get("priorities")
+    if isinstance(raw, list):
+        names: list[str] = []
+        for entry in raw:
+            if isinstance(entry, str) and entry.strip() and entry.strip() not in names:
+                names.append(entry.strip())
+        return names
+    if not isinstance(raw, dict):
+        return []
+    ranked: list[tuple[float, str]] = []
+    for name, priority in raw.items():
+        try:
+            number = float(priority) if not isinstance(priority, bool) else float("nan")
+        except (TypeError, ValueError):
+            continue
+        if str(name).strip() and number == number and abs(number) != float("inf"):
+            ranked.append((number, str(name).strip()))
+    return [name for _number, name in sorted(ranked, key=lambda item: (item[0], locale_key(item[1])))]
+
+
+def locale_key(value: str) -> tuple[str, str]:
+    return value.casefold(), value
+
+
+def parse_board_config(text: str) -> BoardConfigData:
+    """Python port of parseBoardConfig in src/board-config.ts."""
+    valid = True
+    try:
+        parsed = parse_yaml_subset(text)
+    except YamlSubsetError:
+        parsed = None
+        valid = False
+    data = dict(parsed) if isinstance(parsed, dict) else {}
+    folders: list[BoardFolderConfig] = []
+    raw_folders = data.get("folders")
+    if isinstance(raw_folders, list):
+        for entry in raw_folders:
+            if isinstance(entry, str):
+                if entry.strip():
+                    folders.append(BoardFolderConfig(entry.strip(), entry.strip(), len(folders) + 1, entry, []))
+                continue
+            if not isinstance(entry, dict):
+                continue
+            folder_id = next(
+                (item for item in (_config_string(entry.get(key)) for key in ["id", "folder", "path", "name"]) if item),
+                None,
+            )
+            if folder_id:
+                title = _config_string(entry.get("title")) or folder_id
+                folders.append(BoardFolderConfig(folder_id, title, len(folders) + 1, entry, _folder_priorities(entry)))
+    elif isinstance(raw_folders, dict):
+        for key, value in raw_folders.items():
+            folder_id = str(key).strip()
+            if not folder_id:
+                continue
+            title = (value.strip() or None) if isinstance(value, str) else (
+                _config_string(value.get("title")) if isinstance(value, dict) else None
+            )
+            folders.append(BoardFolderConfig(folder_id, title or folder_id, len(folders) + 1, value, _folder_priorities(value)))
+    ignored = {
+        folder.strip().lower()
+        for key in IGNORED_FOLDERS_CONFIG_KEYS
+        for folder in _config_string_list(data.get(key))
+    }
+    top_cards = {
+        normalize_top_card_key(card)
+        for key in TOP_CARDS_CONFIG_KEYS
+        for card in _config_string_list(data.get(key))
+        if normalize_top_card_key(card)
+    }
+    return BoardConfigData(
+        data=data,
+        folders=folders,
+        folder_map={folder.id: folder for folder in folders},
+        ignored_folders=ignored,
+        top_cards=top_cards,
+        source_text=text,
+        valid=valid,
+    )
+
+
+def normalize_top_card_key(value: str) -> str:
+    normalized = value.strip().replace("\\", "/")
+    normalized = re.sub(r"^\./+", "", normalized)
+    normalized = re.sub(r"^/+", "", normalized)
+    return re.sub(r"/+", "/", normalized)
+
+
+def card_top_key(column_id: str, file_name: str) -> str:
+    return normalize_top_card_key(f"{column_id}/{file_name}")
+
+
+def set_top_card(top_cards: set[str], column_id: str, file_name: str, top: bool) -> tuple[set[str], bool]:
+    expected = card_top_key(column_id, file_name).lower()
+    legacy = normalize_top_card_key(file_name).lower()
+    kept: set[str] = set()
+    removed = False
+    for key in top_cards:
+        normalized = normalize_top_card_key(key).lower()
+        if normalized and (normalized == expected or ("/" not in normalized and normalized == legacy)):
+            removed = True
+            continue
+        kept.add(key)
+    if top:
+        kept.add(card_top_key(column_id, file_name))
+    return kept, removed
+
+
+def set_top_cards_in_config_data(data: dict[str, object], top_cards: set[str]) -> None:
+    key = next((alias for alias in TOP_CARDS_CONFIG_KEYS if alias in data), "top")
+    for alias in TOP_CARDS_CONFIG_KEYS:
+        if alias != key:
+            data.pop(alias, None)
+    serialized = sorted(
+        {normalize_top_card_key(card) for card in top_cards if normalize_top_card_key(card)},
+        key=locale_key,
+    )
+    if serialized:
+        data[key] = serialized
+    else:
+        data.pop(key, None)
+
+
+def build_folder_config_value(folder_id: str, title: str, raw_value: object, priorities: list[str] | None) -> object:
+    updated = dict(raw_value) if isinstance(raw_value, dict) else {}
+    if title == folder_id:
+        updated.pop("title", None)
+    else:
+        updated["title"] = title
+    if priorities:
+        updated["priorities"] = list(priorities)
+    else:
+        updated.pop("priorities", None)
+    if not updated or list(updated) == ["title"]:
+        return title
+    return updated
+
+
+def serialize_board_config(data: dict[str, object], existing_text: str) -> str:
+    if not data:
+        return ""
+    serialized = dump_yaml_subset(data).strip()
+    return serialized + ("\r\n" if "\r\n" in existing_text else "\n") if serialized else ""
+
+
+def compare_columns_key(column: "BoardColumnInfo") -> tuple[float, float, str, str]:
+    order = float(column.order) if column.order is not None else float("inf")
+    workflow = DEFAULT_WORKFLOW_COLUMN_ORDER.get(
+        column.id.strip().lower(), DEFAULT_WORKFLOW_COLUMN_ORDER.get(column.title.strip().lower(), float("inf"))
+    )
+    return (order, workflow, *locale_key(column.title))
+
+
+@dataclass
+class BoardColumnInfo:
+    id: str
+    title: str
+    order: int | None
+    path: str
+
+
+def slugify_file_name(value: str) -> str:
+    """Python port of slugifyFileName in src/file-names.ts."""
+    import unicodedata
+
+    trimmed = unicodedata.normalize("NFC", value).strip().lower()
+    slug = "".join(char if unicodedata.category(char)[0] in "LN" else "-" for char in trimmed)
+    return re.sub(r"-+", "-", slug).strip("-")
+
+
+def make_unique_file_name(desired: str, existing: Iterable[str]) -> str:
+    """Python port of makeUniqueFileName in src/file-names.ts."""
+    taken = {name.lower() for name in existing}
+    if desired.lower() not in taken:
+        return desired
+    dot = desired.rfind(".")
+    stem, extension = (desired[:dot], desired[dot:]) if dot > 0 else (desired, "")
+    match = re.match(r"^(.+)-(\d+)$", stem)
+    base = match.group(1) if match else stem
+    width = len(match.group(2)) if match else 0
+    counter = int(match.group(2)) + 1 if match else 2
+    while True:
+        suffix = str(counter).zfill(width) if width > 1 else str(counter)
+        candidate = f"{base}-{suffix}{extension}"
+        if candidate.lower() not in taken:
+            return candidate
+        counter += 1
+
+
+def build_new_card_content(title: str, template: str | None) -> str:
+    """Python port of buildNewCardContent plus resolveCursorPlaceholder in src/new-card.ts."""
+    safe_title = title.strip() or DEFAULT_CARD_TITLE
+    if template is None:
+        content = f"# {safe_title}\n\n"
+    elif "{{TITLE}}" in template:
+        content = template.replace("{{TITLE}}", safe_title)
+    elif not template:
+        content = f"# {safe_title}\n\n"
+    else:
+        newline = template.find("\n")
+        end = len(template) if newline == -1 else newline - (1 if newline > 0 and template[newline - 1] == "\r" else 0)
+        first_line = template[:end].rstrip()
+        with_title = f"{first_line} {safe_title}" if first_line else safe_title
+        if not re.match(r"^#{1,6}\s+\S", with_title):
+            with_title = f"# {with_title}".rstrip()
+        content = with_title + template[end:]
+    return content.replace("{{CURSOR}}", "")
+
+
+def markdown_card_title(content: str, fallback: str) -> str:
+    for line in content.split("\n"):
+        stripped = line.strip()
+        if re.match(r"^#{1,6}\s+\S", stripped):
+            return re.sub(r"^#{1,6}\s+", "", stripped).strip() or fallback
+    return fallback
+
+
+def set_markdown_card_title(content: str, title: str) -> str:
+    for match in re.finditer(r"(?m)^[ \t]*(#{1,6})[ \t]+\S[^\n]*$", content):
+        if len(match.group(1)) == 1:
+            return content[:match.start()] + f"# {title}" + content[match.end():]
+        break
+    return f"# {title}\n\n" + content.lstrip("\n")
+
+
+def single_line(value: str) -> str:
+    return " ".join(value.split())
+
+
+def card_metadata_text(value: object, name: str) -> str:
+    if isinstance(value, list) and all(isinstance(item, str) for item in value):
+        return single_line(", ".join(item.strip() for item in value if item.strip()))
+    if isinstance(value, str):
+        return single_line(value)
+    raise RpcError("invalid_params", f"`{name}` must be a string" + (" or a list of strings" if name == "tags" else ""))
+
+
+def iso_from_timestamp(value: float) -> str:
+    return dt.datetime.fromtimestamp(value, dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+class KanbanBoardService:
+    """Board reads and mutations with the same files and .kanban writes as the VS Code board."""
+
+    def __init__(
+        self,
+        paths: BoardPaths,
+        lock: "threading.RLock",
+        active_task_paths: Callable[[], set[str]],
+        move_file: Callable[[str, str], None],
+        log: LogSink,
+        on_change: Callable[[], None] | None = None,
+    ) -> None:
+        self.paths = paths
+        self.lock = lock
+        self.active_task_paths = active_task_paths
+        self.move_file = move_file
+        self.log = log
+        self.on_change = on_change or (lambda: None)
+
+    @property
+    def board_name(self) -> str:
+        return os.path.basename(self.paths.root.rstrip("\\/")) or self.paths.root
+
+    def read_config(self) -> BoardConfigData:
+        try:
+            text = Path(self.paths.kanban_marker_path).read_bytes().decode(ENCODING, errors="replace")
+        except OSError:
+            return BoardConfigData({}, [], {}, set(), set(), "", False)
+        return parse_board_config(text)
+
+    def columns(self, config: BoardConfigData) -> list[BoardColumnInfo]:
+        try:
+            entries = sorted(os.scandir(self.paths.tasks_root), key=lambda entry: entry.name)
+        except OSError:
+            return []
+        columns = []
+        for entry in entries:
+            if entry.name.startswith(".") or config.is_ignored(entry.name) or not entry.is_dir():
+                continue
+            configured = config.folder_map.get(entry.name)
+            title = (configured.title.strip() or entry.name) if configured else entry.name
+            columns.append(BoardColumnInfo(entry.name, title, configured.order if configured else None, entry.path))
+        if not config.folders:
+            return sorted(columns, key=compare_columns_key)
+        by_id = {column.id: column for column in columns}
+        configured_columns = [by_id[folder.id] for folder in config.folders if folder.id in by_id]
+        extras = sorted((column for column in columns if column.id not in config.folder_map), key=compare_columns_key)
+        return configured_columns + extras
+
+    def column_file_names(self, column: BoardColumnInfo, config: BoardConfigData) -> list[str]:
+        """Card file names in the order the board shows them: top cards, then the rest."""
+        configured = config.folder_map.get(column.id)
+        ranks = {name: rank for rank, name in enumerate(configured.priorities)} if configured else {}
+        cards: list[tuple[float, tuple[str, str], str]] = []
+        try:
+            entries = list(os.scandir(column.path))
+        except OSError:
+            return []
+        for entry in entries:
+            lower = entry.name.lower()
+            if not lower.endswith(".md") or lower == "folder.md" or not entry.is_file():
+                continue
+            try:
+                title = markdown_card_title(read_board_markdown(entry.path), entry.name[:-3])
+            except OSError:
+                title = entry.name[:-3]
+            cards.append((ranks.get(entry.name, float("inf")), locale_key(title), entry.name))
+        names = [name for *_key, name in sorted(cards)]
+        return [name for name in names if config.is_top(column.id, name)] + [
+            name for name in names if not config.is_top(column.id, name)
+        ]
+
+    def revision(self) -> str:
+        digest = hashlib.sha256()
+        try:
+            info = os.stat(self.paths.kanban_marker_path)
+            digest.update(f".kanban:{info.st_mtime_ns}:{info.st_size}\n".encode())
+        except OSError:
+            digest.update(b".kanban:missing\n")
+        config = self.read_config()
+        for column in self.columns(config):
+            digest.update(f"column:{column.id}:{column.title}\n".encode(ENCODING, errors="replace"))
+            try:
+                entries = sorted(os.scandir(column.path), key=lambda entry: entry.name)
+            except OSError:
+                continue
+            for entry in entries:
+                if not entry.name.lower().endswith(".md"):
+                    continue
+                try:
+                    info = entry.stat()
+                except OSError:
+                    continue
+                digest.update(f"{entry.name}:{info.st_size}:{info.st_mtime_ns}\n".encode(ENCODING, errors="replace"))
+        return digest.hexdigest()[:16]
+
+    def display_title(self, column: BoardColumnInfo) -> str:
+        if column.title != column.id:
+            return column.title
+        return column.id[:1].upper() + column.id[1:]
+
+    def card_payload(self, column_id: str, path: str, *, include_markdown: bool, active: set[str] | None = None) -> dict[str, object]:
+        content = read_board_markdown(path)
+        file_name = os.path.basename(path)
+        card = TaskCard(path, TaskStep.BACKLOG, self.paths, content)
+        agent = card.agent_id or ""
+        kind = agent_kind_from_value(card.agent_kind_value) or agent_kind_from_agent_id(agent) or agent_kind_from_tags(card.tags)
+        if kind is None:
+            try:
+                spec = card.model_spec
+            except ValueError:
+                spec = None
+            kind = spec.agent_kind if spec else None
+        active_paths = self.active_task_paths() if active is None else active
+        payload: dict[str, object] = {
+            "id": f"{column_id}/{file_name}",
+            "column": column_id,
+            "fileName": file_name,
+            "title": markdown_card_title(content, file_name[:-3] if file_name.lower().endswith(".md") else file_name),
+            "tags": card.tags,
+            "project": card.project_alias,
+            "model": card.model_value or "",
+            "agent": agent,
+            "agentKind": kind.value if kind else None,
+            "repo": card.repo_path or "",
+            "description": card.description_body,
+            "comments": card.comments_body,
+            "report": card.report_body,
+            "active": normalize_path(path) in active_paths,
+            "modifiedAtUtc": iso_from_timestamp(os.path.getmtime(path)),
+        }
+        if include_markdown:
+            payload["markdown"] = content
+        return payload
+
+    def get_board(self) -> dict[str, object]:
+        config = self.read_config()
+        active = self.active_task_paths()
+        columns = []
+        for column in self.columns(config):
+            cards = []
+            for name in self.column_file_names(column, config):
+                try:
+                    cards.append(self.card_payload(column.id, os.path.join(column.path, name), include_markdown=False, active=active))
+                except OSError:
+                    continue
+            columns.append({"id": column.id, "title": self.display_title(column), "cards": cards})
+        return {"name": self.board_name, "revision": self.revision(), "columns": columns}
+
+    def resolve_column(self, config: BoardConfigData, column_id: object) -> BoardColumnInfo:
+        if not isinstance(column_id, str) or not column_id.strip():
+            raise RpcError("invalid_params", "A column id is required.")
+        for column in self.columns(config):
+            if column.id == column_id:
+                return column
+        raise RpcError("not_found", f"No column {column_id}")
+
+    def resolve_card(self, config: BoardConfigData, card_id: object) -> tuple[BoardColumnInfo, str]:
+        if not isinstance(card_id, str) or not card_id.strip():
+            raise RpcError("invalid_params", "A card id is required.")
+        parts = card_id.replace("\\", "/").split("/")
+        if len(parts) != 2 or not parts[1].lower().endswith(".md") or parts[1] in {".", ".."}:
+            raise RpcError("invalid_params", f"Invalid card id {card_id}")
+        try:
+            column = self.resolve_column(config, parts[0])
+        except RpcError:
+            raise RpcError("not_found", f"No card {card_id}") from None
+        path = os.path.join(column.path, parts[1])
+        if not os.path.isfile(path) or parts[1].lower() == "folder.md":
+            raise RpcError("not_found", f"No card {card_id}")
+        return column, path
+
+    def get_card(self, card_id: object) -> dict[str, object]:
+        config = self.read_config()
+        column, path = self.resolve_card(config, card_id)
+        return self.card_payload(column.id, path, include_markdown=True)
+
+    def move_card(self, card_id: object, to_column: object, index: object = None) -> dict[str, object]:
+        index = self._optional_index(index)
+        with self.lock:
+            config = self.read_config()
+            source, path = self.resolve_card(config, card_id)
+            target = self.resolve_column(config, to_column)
+            new_path = self._move(config, source, path, target, index)
+        self.on_change()
+        return self.card_payload(target.id, new_path, include_markdown=True)
+
+    def _move(self, config: BoardConfigData, source: BoardColumnInfo, path: str, target: BoardColumnInfo, index: int | None) -> str:
+        file_name = os.path.basename(path)
+        if source.id == target.id:
+            order = [name for name in self.column_file_names(source, config) if name != file_name]
+            order.insert(len(order) if index is None else min(index, len(order)), file_name)
+            self.write_card_order(config, {source.id: order}, None)
+            return path
+        if source.id == "doing" and normalize_path(path) in self.active_task_paths():
+            raise RpcError("conflict", f"An agent is running {source.id}/{file_name}; wait for it to finish.")
+        target_order = self.column_file_names(target, config)
+        source_order = [name for name in self.column_file_names(source, config) if name != file_name]
+        new_name = make_unique_file_name(file_name, os.listdir(target.path))
+        new_path = os.path.join(target.path, new_name)
+        self.move_file(path, new_path)
+        self.log.info(f"P2P moved card: {source.id}/{file_name} -> {target.id}/{new_name}")
+        target_order.insert(len(target_order) if index is None else min(index, len(target_order)), new_name)
+        top_cards, was_top = set_top_card(config.top_cards, source.id, file_name, False)
+        if was_top:
+            top_cards.add(card_top_key(target.id, new_name))
+        self.write_card_order(config, {target.id: target_order, source.id: source_order}, top_cards)
+        return new_path
+
+    def write_card_order(self, config: BoardConfigData, overrides: dict[str, list[str]], top_cards: set[str] | None) -> None:
+        """Write folders.<column>.priorities like updateBoardCardPriorities in src/extension.ts."""
+        fresh = self.read_config()
+        if not fresh.valid or (not fresh.folders and re.search(r"\bfolders\s*:", fresh.source_text, re.I)):
+            self.log.warn(f"Skipped card order update because {self.paths.kanban_marker_path} could not be parsed.")
+            return
+        columns = self.columns(fresh)
+        next_data = dict(fresh.data)
+        if columns:
+            folders: dict[str, object] = {}
+            for column in columns:
+                existing = fresh.folder_map.get(column.id)
+                priorities = overrides[column.id] if column.id in overrides else (existing.priorities if existing else [])
+                folders[column.id] = build_folder_config_value(
+                    column.id, column.title, existing.raw_value if existing else None, priorities
+                )
+            next_data["folders"] = folders
+        else:
+            next_data.pop("folders", None)
+        if top_cards is not None:
+            set_top_cards_in_config_data(next_data, top_cards)
+        serialized = serialize_board_config(next_data, fresh.source_text)
+        if serialized.replace("\r\n", "\n") == fresh.source_text.replace("\r\n", "\n"):
+            return
+        target = Path(self.paths.kanban_marker_path)
+        with tempfile.NamedTemporaryFile("wb", dir=target.parent, prefix=".kanban-", suffix=".tmp", delete=False) as staged:
+            staged.write(serialized.encode(ENCODING))
+        os.replace(staged.name, target)
+
+    def create_card(self, params: dict[str, object]) -> dict[str, object]:
+        title = params.get("title", "")
+        if not isinstance(title, str):
+            raise RpcError("invalid_params", "`title` must be a string.")
+        index = self._optional_index(params.get("index"), default=0)
+        with self.lock:
+            config = self.read_config()
+            column_id = params.get("column")
+            if column_id is None:
+                ids = {column.id for column in self.columns(config)}
+                column_id = "new" if "new" in ids else "backlog"
+            column = self.resolve_column(config, column_id)
+            file_name = make_unique_file_name(f"{slugify_file_name(title) or 'new-ticket'}.md", os.listdir(column.path))
+            try:
+                template = read_board_markdown(self.paths.task_template_path)
+            except OSError:
+                template = None
+            content = build_new_card_content(title, template)
+            content = self._apply_fields(content, params)
+            order = self.column_file_names(column, config)
+            has_top_cards = any(config.is_top(column.id, name) for name in order)
+            path = os.path.join(column.path, file_name)
+            with open(path, "x", encoding=ENCODING, newline="\n") as handle:
+                handle.write(content)
+            self.log.info(f"P2P created card: {column.id}/{file_name}")
+            order.insert(min(index, len(order)), file_name)
+            top_cards, _removed = set_top_card(config.top_cards, column.id, file_name, has_top_cards)
+            self.write_card_order(config, {column.id: order}, top_cards)
+        self.on_change()
+        return self.card_payload(column.id, path, include_markdown=True)
+
+    def update_card(self, params: dict[str, object]) -> dict[str, object]:
+        if not isinstance(params.get("title", ""), str):
+            raise RpcError("invalid_params", "`title` must be a string.")
+        with self.lock:
+            config = self.read_config()
+            column, path = self.resolve_card(config, params.get("id"))
+
+            def edit(content: str) -> str:
+                title = params.get("title")
+                if isinstance(title, str) and title.strip():
+                    content = set_markdown_card_title(content, single_line(title))
+                return self._apply_fields(content, params)
+
+            TaskCard.load(path, TaskStep.BACKLOG, self.paths)._update(edit)
+        self.on_change()
+        return self.card_payload(column.id, path, include_markdown=True)
+
+    def comment_card(self, params: dict[str, object]) -> dict[str, object]:
+        text = params.get("text")
+        author = params.get("author") or "mobile"
+        if not isinstance(text, str) or not text.strip():
+            raise RpcError("invalid_params", "`text` must be a non-empty string.")
+        if not isinstance(author, str):
+            raise RpcError("invalid_params", "`author` must be a string.")
+        stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M")
+        heading = f"### Reply ({single_line(author) or 'mobile'}, {stamp} UTC)"
+        # Escape headings so a reply cannot end the Comments section.
+        body = re.sub(r"(?m)^( {0,3})(#{1,6})(?=\s|$)", r"\1\\\2", text.replace("\r\n", "\n").strip("\n"))
+
+        def append(content: str) -> str:
+            content = ensure_task_template(content)
+            existing = get_section_body(content, "Comments")
+            comments = (existing.rstrip() + "\n\n" if existing.strip() else "") + heading + "\n" + body
+            return set_section_body(content, "Comments", comments)
+
+        with self.lock:
+            config = self.read_config()
+            column, path = self.resolve_card(config, params.get("id"))
+            TaskCard.load(path, TaskStep.BACKLOG, self.paths)._update(append)
+            self.log.info(f"P2P reply added to {column.id}/{os.path.basename(path)}")
+            if column.id == "blocked":
+                backlog = next((item for item in self.columns(config) if item.id == "backlog"), None)
+                if backlog is not None:
+                    path = self._move(config, column, path, backlog, None)
+                    column = backlog
+        self.on_change()
+        return self.card_payload(column.id, path, include_markdown=True)
+
+    def card_log(self, card_id: object, max_bytes: object = None) -> dict[str, object]:
+        limit = P2P_DEFAULT_LOG_BYTES if max_bytes is None else max_bytes
+        if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+            raise RpcError("invalid_params", "`maxBytes` must be a positive integer.")
+        limit = min(limit, P2P_MAX_MESSAGE_BYTES // 2)
+        config = self.read_config()
+        _column, path = self.resolve_card(config, card_id)
+        prefix = sanitize_file_name(Path(path).stem)[:40]
+        pattern = re.compile(rf"^{re.escape(prefix)}-[a-z0-9_]{{8}}\.log$")
+        directory = os.path.join(self.paths.logs_root, "agents")
+        candidates = []
+        try:
+            for entry in os.scandir(directory):
+                if pattern.match(entry.name) and entry.is_file():
+                    candidates.append((entry.stat().st_mtime, entry.path))
+        except OSError:
+            pass
+        if not candidates:
+            return {"text": "", "path": ""}
+        log_path = max(candidates)[1]
+        with open(log_path, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            handle.seek(max(0, size - limit))
+            data = handle.read()
+        text = data.decode(ENCODING, errors="replace")
+        if size > limit and "\n" in text:
+            text = text.split("\n", 1)[1]
+        return {"text": text, "path": Path(log_path).relative_to(self.paths.root).as_posix()}
+
+    def card_chat(self, card_id: object, max_items: object = None, since: object = None) -> dict[str, object]:
+        if max_items is not None and (not isinstance(max_items, int) or isinstance(max_items, bool) or max_items < 0):
+            raise RpcError("invalid_params", "`maxItems` must be a non-negative integer.")
+        if since is not None and not isinstance(since, str):
+            raise RpcError("invalid_params", "`since` must be a string.")
+        limit = min(400, max(1, 80 if max_items is None else max_items))
+        config = self.read_config()
+        _column, card_path = self.resolve_card(config, card_id)
+        prefix = sanitize_file_name(Path(card_path).stem)[:40]
+        pattern = re.compile(rf"^{re.escape(prefix)}-[a-z0-9_]{{8}}\.log$")
+        directory = os.path.join(self.paths.logs_root, "agents")
+        logs: list[tuple[int, str, os.stat_result]] = []
+        try:
+            for entry in os.scandir(directory):
+                if pattern.match(entry.name) and entry.is_file():
+                    info = entry.stat()
+                    logs.append((info.st_mtime_ns, entry.path, info))
+        except OSError:
+            pass
+        logs.sort(key=lambda item: (item[0], item[1]))
+        digest = hashlib.sha256()
+        for _mtime, path, info in logs:
+            digest.update(f"{path}\0{info.st_size}\0{info.st_mtime_ns}\n".encode(ENCODING, errors="replace"))
+        try:
+            card_info = os.stat(card_path)
+            digest.update(f"{card_path}\0{card_info.st_size}\0{card_info.st_mtime_ns}\n".encode(ENCODING, errors="replace"))
+        except OSError:
+            digest.update(f"{card_path}\0missing\n".encode(ENCODING, errors="replace"))
+        cursor = digest.hexdigest()[:16]
+        if since == cursor:
+            return {"cursor": cursor, "unchanged": True, "items": [], "truncated": False}
+
+        items: list[dict[str, object]] = []
+        def add(kind: str, text: str, stamp: str | None = None, tool: str | None = None,
+                detail: str | None = None, ok: bool | None = None) -> None:
+            text = text.strip()
+            if not text:
+                return
+            row: dict[str, object] = {"kind": kind, "time": stamp, "text": text[:8000] if kind == "agent" else text,
+                                      "tool": tool, "detail": detail[:600] if detail else None, "ok": ok}
+            items.append(row)
+
+        def utc_local(value: str) -> str | None:
+            try:
+                local = dt.datetime.strptime(value, "%Y-%m-%d %H:%M:%S").astimezone()
+                return local.astimezone(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+            except (ValueError, OverflowError):
+                return None
+
+        def clean_agent(value: str, stamp: str | None) -> int | None:
+            status_words: list[str] = []
+            summaries: list[str] = []
+            kept: list[str] = []
+            for line in value.splitlines():
+                match = re.match(r"^\s*ORCHESTRATOR_STATUS:\s*(.*?)\s*$", line, re.I)
+                if match:
+                    status_words.append(match[1].strip().capitalize())
+                    continue
+                match = re.match(r"^\s*ORCHESTRATOR_SUMMARY:\s*(.*?)\s*$", line, re.I)
+                if match:
+                    summary = match[1].strip()
+                    summaries.append(summary)
+                    continue
+                kept.append(line)
+            if not "\n".join(kept).strip():
+                row_index = None
+            else:
+                row_index = len(items)
+                add("agent", "\n".join(kept), stamp)
+            if status_words and not summaries:
+                summaries.append("Agent reported status")
+            for index, summary in enumerate(summaries):
+                state = status_words[min(index, len(status_words) - 1)] if status_words else "Done"
+                add("status", f"{state}: {summary}", stamp)
+            if row_index is None:
+                return None
+            return row_index
+
+        def tool_summary(name: str, raw: str) -> tuple[str, str]:
+            detail = single_line(raw)
+            shown = raw.strip()
+            shown = re.sub(r"^cd\s+.+?\s+&&\s+", "", shown, flags=re.I)
+            # Unwrap common Codex shell launchers while retaining the actual command.
+            wrapper = re.match(r'^"[^"\n]*pwsh\.exe"\s+-Command\s+(.+)$', shown, re.I | re.S)
+            if wrapper:
+                shown = wrapper[1].strip()
+                if len(shown) >= 2 and shown[0] == shown[-1] and shown[0] in "\"'":
+                    shown = shown[1:-1]
+                shown = shown.replace('\\"', '"')
+            wrapper = re.match(r"^bash\s+-lc\s+'(.*)'$", shown, re.I)
+            if wrapper:
+                shown = wrapper[1]
+            first = shown.splitlines()[0].strip() if shown else ""
+            if name.lower() in {"bash", "shell", "powershell", "command_execution"}:
+                summary = "Ran " + first
+                if len(summary) > 80:
+                    summary = summary[:77].rstrip() + "..."
+            elif name.lower() in {"read", "read_file"}:
+                summary = "Read " + os.path.basename(raw.rstrip("\\/"))
+            elif name.lower() in {"edit", "write", "write_file"}:
+                summary = ("Wrote " if name.lower() in {"write", "write_file"} else "Edited ") + os.path.basename(raw.rstrip("\\/"))
+            elif name.lower() in {"file_change", "filechange"}:
+                paths: list[str] = []
+                try:
+                    parsed = json.loads(raw)
+                    def collect_paths(value: object) -> None:
+                        if isinstance(value, dict):
+                            for key, child in value.items():
+                                if key.lower() in {"path", "file"} and isinstance(child, str):
+                                    paths.append(child)
+                                else:
+                                    collect_paths(child)
+                        elif isinstance(value, list):
+                            for child in value:
+                                collect_paths(child)
+                    collect_paths(parsed)
+                except (ValueError, TypeError):
+                    paths = re.findall(r"(?:path|file)[=: ]+([^,\]}]+)", raw, re.I)
+                bases = [os.path.basename(p.strip().strip('"\'')) for p in paths if p.strip()]
+                summary = "Edited " + (", ".join(bases) if len(bases) <= 4 else f"{len(bases)} files") if bases else "Edited files"
+            elif name.lower() in {"grep", "search", "glob", "find"}:
+                pattern_text = single_line(raw)
+                summary = f'Searched "{pattern_text[:60]}"'
+            elif name.lower() in {"webfetch", "fetch", "web_search"}:
+                host = re.search(r"https?://([^/\s]+)", raw)
+                summary = "Fetched " + (host[1] if host else "web")
+            else:
+                summary = name + (" " + first if first else "")
+            return summary, detail
+
+        line_re = re.compile(r"^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\]\s+(INFO|WARN|ERROR)\s+(.*)$")
+        seen_claude: dict[str, int] = {}
+        pending_claude_tools: dict[str, int] = {}
+        for _mtime, path, info in logs:
+            try:
+                with open(path, "rb") as handle:
+                    handle.seek(max(0, info.st_size - 2 * 1024 * 1024))
+                    data = handle.read()
+                if info.st_size > 2 * 1024 * 1024:
+                    newline = data.find(b"\n")
+                    data = data[newline + 1:] if newline >= 0 else b""
+                content = data.decode(ENCODING, errors="replace")
+            except OSError:
+                continue
+            plain_agent_last: tuple[str, int] | None = None
+            for raw_line in content.splitlines():
+                match = line_re.match(raw_line)
+                if not match:
+                    continue
+                stamp, level, message = match.groups()
+                when = utc_local(stamp)
+                if level in {"WARN", "ERROR"}:
+                    plain_agent_last = None
+                    add("error", message[:500], when)
+                    continue
+                task_move = re.search(r"Moved task: .*? -> (.+)$", message)
+                if message.startswith("Task blocked:"):
+                    plain_agent_last = None
+                    add("status", "Moved to blocked", when)
+                elif message.startswith("Task completed:"):
+                    plain_agent_last = None
+                    add("status", "Moved to done", when)
+                elif task_move:
+                    plain_agent_last = None
+                    target = task_move[1].replace("\\", "/").rstrip("/").split("/")[-2:-1]
+                    add("status", "Moved to " + (target[0] if target else "done"), when)
+                elif message.startswith("Starting "):
+                    plain_agent_last = None
+                    run = re.match(r"Starting ([^:]+):\s*(.*)", message)
+                    if run:
+                        agent, command = run.groups()
+                        model = re.search(r"--model(?:=|\s+)([^\s]+)", command)
+                        effort = re.search(r"model_reasoning_effort\s*=\s*[\"']?([^\s\"']+)|--effort\s+([^\s]+)", command)
+                        label = [agent]
+                        if model:
+                            label.append(model[1])
+                        if effort:
+                            label.append(effort[1] or effort[2])
+                        add("run", " · ".join(label), when)
+                elif " stdout: " in message:
+                    agent, payload = message.split(" stdout: ", 1)
+                    event = None
+                    try:
+                        event = json.loads(payload)
+                    except (ValueError, TypeError):
+                        pass
+                    if not isinstance(event, dict):
+                        if agent.lower() not in {"claude", "codex"}:
+                            if plain_agent_last and plain_agent_last[0] == agent:
+                                row = items[plain_agent_last[1]]
+                                row["text"] = (str(row["text"]) + "\n" + payload).strip()[:8000]
+                            else:
+                                row_index = clean_agent(payload, when)
+                                plain_agent_last = (agent, row_index) if row_index is not None else None
+                        else:
+                            plain_agent_last = None
+                        continue
+                    plain_agent_last = None
+                    if agent.lower() == "claude":
+                        event_type = event.get("type")
+                        if event_type == "assistant":
+                            msg = event.get("message") or {}
+                            msgid = msg.get("id")
+                            for block in msg.get("content", []) if isinstance(msg, dict) else []:
+                                if not isinstance(block, dict):
+                                    continue
+                                if block.get("type") == "text":
+                                    value = block.get("text", "")
+                                    if msgid and msgid in seen_claude:
+                                        row = items[seen_claude[msgid]]
+                                        row["text"] = (str(row["text"]) + "\n" + str(value)).strip()[:8000]
+                                    elif value:
+                                        row_index = clean_agent(str(value), when)
+                                        if row_index is not None and msgid:
+                                            seen_claude[msgid] = row_index
+                                elif block.get("type") == "tool_use":
+                                    name = str(block.get("name") or "Tool")
+                                    inp = block.get("input") or {}
+                                    raw = str(inp.get("command") or inp.get("file_path") or inp.get("pattern") or json.dumps(inp, ensure_ascii=False)) if isinstance(inp, dict) else str(inp)
+                                    summary, detail = tool_summary(name, raw)
+                                    tool_id = block.get("id")
+                                    tool_index = len(items)
+                                    add("tool", summary, when, name, detail, None)
+                                    if tool_id:
+                                        pending_claude_tools[str(tool_id)] = tool_index
+                        elif event_type == "user":
+                            msg = event.get("message") or {}
+                            for block in msg.get("content", []) if isinstance(msg, dict) else []:
+                                if isinstance(block, dict) and block.get("type") == "tool_result":
+                                    tool_index = pending_claude_tools.get(str(block.get("tool_use_id")))
+                                    if tool_index is not None:
+                                        items[tool_index]["ok"] = not bool(block.get("is_error"))
+                        elif event_type == "result":
+                            if event.get("is_error"):
+                                add("error", str(event.get("result", ""))[:500], when)
+                            else:
+                                seconds = int(float(event.get("duration_ms", 0)) / 1000 + 0.5)
+                                duration = f"{int(seconds / 60 + 0.5)} min" if seconds >= 120 else f"{seconds} s"
+                                add("status", "Finished in " + duration, when)
+                    elif agent.lower() == "codex":
+                        event_type = event.get("type")
+                        item = event.get("item") or {}
+                        subtype = item.get("type") if isinstance(item, dict) else ""
+                        if event_type == "item.completed" and subtype == "agent_message":
+                            clean_agent(str(item.get("text", "")), when)
+                        elif event_type == "item.completed" and subtype == "command_execution":
+                            command = str(item.get("command", ""))
+                            summary, detail = tool_summary("command_execution", command)
+                            add("tool", summary, when, "Shell", detail, item.get("exit_code") == 0 if isinstance(item.get("exit_code"), int) else None)
+                        elif event_type == "item.completed" and subtype == "file_change":
+                            raw = json.dumps(item.get("changes", item), ensure_ascii=False)
+                            summary, detail = tool_summary("file_change", raw)
+                            add("tool", summary, when, "FileChange", detail, True)
+                        elif event_type == "turn.completed":
+                            add("status", "Turn finished", when)
+                        elif event_type in {"error", "turn.failed"}:
+                            add("error", str(event.get("message") or event.get("error") or event)[:500], when)
+
+        content = read_board_markdown(card_path)
+        comments = get_section_body(content, "Comments")
+        # Report is a level-three subsection of Comments and must not enter the chat.
+        comments = CardSections("## Comments\n" + comments).body("Comments", 2)
+        comments = re.split(r"(?m)^ {0,3}### Report\s*#*\s*$", comments, maxsplit=1)[0]
+        blocks: list[dict[str, object]] = []
+        headings = list(re.finditer(r"(?m)^ {0,3}###\s+.*$", comments))
+        parts: list[tuple[str, str]] = []
+        if headings:
+            if comments[:headings[0].start()].strip():
+                parts.append(("", comments[:headings[0].start()].strip()))
+            for index, heading in enumerate(headings):
+                end = headings[index + 1].start() if index + 1 < len(headings) else len(comments)
+                parts.append((heading.group().strip(), comments[heading.end():end].strip()))
+        else:
+            parts.extend(("", para.strip()) for para in re.split(r"\n\s*\n", comments) if para.strip())
+        reply_re = re.compile(r"^### Reply \((.*?), (\d{4}-\d\d-\d\d \d\d:\d\d) UTC\)$")
+        for heading, body in parts:
+            reply = reply_re.match(heading)
+            if reply:
+                try:
+                    stamp = dt.datetime.strptime(reply[2], "%Y-%m-%d %H:%M").replace(tzinfo=dt.timezone.utc).isoformat().replace("+00:00", "Z")
+                except ValueError:
+                    stamp = None
+                blocks.append({"kind": "user", "time": stamp, "text": body, "tool": None, "detail": None, "ok": None})
+            else:
+                for paragraph in re.split(r"\n\s*\n(?=>)", body):
+                    if paragraph.strip():
+                        markdown = (heading + "\n" if heading else "") + paragraph.strip()
+                        blocks.append({"kind": "comment", "time": None, "text": markdown, "tool": None, "detail": None, "ok": None})
+        for index, row in enumerate(blocks):
+            if row["time"] is None:
+                later = next((future["time"] for future in blocks[index + 1:] if future["time"] is not None), None)
+                row["time"] = later
+        # Merge chronological comments into the log sequence; untimed comments trail the conversation.
+        combined = items + blocks
+        indexed = list(enumerate(combined))
+        indexed.sort(key=lambda pair: (
+            pair[1]["time"] is None,
+            pair[1]["time"] or "",
+            0 if pair[1]["kind"] == "comment" else 1,
+            pair[0],
+        ))
+        combined = [row for _index, row in indexed]
+        deduped: list[dict[str, object]] = []
+        for row in combined:
+            if row["kind"] == "status" and deduped and deduped[-1]["kind"] == "status" and deduped[-1]["text"] == row["text"]:
+                continue
+            deduped.append(row)
+        truncated = len(deduped) > limit
+        return {"cursor": cursor, "unchanged": False, "items": deduped[-limit:], "truncated": truncated}
+
+    def _apply_fields(self, content: str, params: dict[str, object]) -> str:
+        for key, field in [("tags", "Tags"), ("project", "Project"), ("model", "Model")]:
+            if params.get(key) is not None:
+                content = set_metadata_value(content, field, card_metadata_text(params[key], key))
+        description = params.get("description")
+        if description is not None:
+            if not isinstance(description, str):
+                raise RpcError("invalid_params", "`description` must be a string.")
+            content = set_section_body(content, "Description", description.replace("\r\n", "\n"))
+        return content
+
+    @staticmethod
+    def _optional_index(value: object, default: int | None = None) -> int | None:
+        if value is None:
+            return default
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            raise RpcError("invalid_params", "`index` must be a non-negative integer.")
+        return value
+
+
+class KanbanRpcHandler:
+    """Dispatch one decoded /ai-kanban/rpc/1.0.0 request to the board service."""
+
+    def __init__(self, board: KanbanBoardService, runner_peer_id: Callable[[], str | None]) -> None:
+        self.board = board
+        self.runner_peer_id = runner_peer_id
+
+    def handle(self, message: object) -> dict[str, object] | None:
+        if not isinstance(message, dict) or "method" not in message:
+            return None
+        request_id = message.get("id")
+        try:
+            method = message.get("method")
+            params = message.get("params")
+            params = {} if params is None else params
+            if not isinstance(method, str):
+                raise RpcError("invalid_params", "`method` must be a string.")
+            if not isinstance(params, dict):
+                raise RpcError("invalid_params", "`params` must be an object.")
+            result = self.dispatch(method, params)
+        except RpcError as exc:
+            return {"id": request_id, "error": {"code": exc.code, "message": str(exc)}}
+        except BlockingIOError as exc:
+            return {"id": request_id, "error": {"code": "conflict", "message": f"The card changed during the update: {exc}"}}
+        except FileExistsError as exc:
+            return {"id": request_id, "error": {"code": "conflict", "message": str(exc)}}
+        except FileNotFoundError as exc:
+            return {"id": request_id, "error": {"code": "not_found", "message": str(exc)}}
+        except Exception as exc:
+            self.board.log.error(f"P2P request {message.get('method')!r} failed: {type(exc).__name__}: {exc}")
+            return {"id": request_id, "error": {"code": "internal", "message": f"{type(exc).__name__}: {exc}"}}
+        return {"id": request_id, "result": result}
+
+    def dispatch(self, method: str, params: dict[str, object]) -> object:
+        if method == "hello":
+            return {
+                "protocolVersion": P2P_PROTOCOL_VERSION,
+                "boardName": self.board.board_name,
+                "runnerPeerId": self.runner_peer_id(),
+                "runnerVersion": runner_version(),
+            }
+        if method == "board.get":
+            return self.board.get_board()
+        if method == "card.get":
+            return self.board.get_card(params.get("id"))
+        if method == "card.move":
+            return self.board.move_card(params.get("id"), params.get("toColumn"), params.get("index"))
+        if method == "card.create":
+            return self.board.create_card(params)
+        if method == "card.update":
+            return self.board.update_card(params)
+        if method == "card.comment":
+            return self.board.comment_card(params)
+        if method == "card.log":
+            return self.board.card_log(params.get("id"), params.get("maxBytes"))
+        if method == "card.chat":
+            return self.board.card_chat(params.get("id"), params.get("maxItems"), params.get("since"))
+        raise RpcError("unsupported", f"Unknown method {method}")
+
+
+def runner_version() -> str:
+    try:
+        return "sha256:" + hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:12]
+    except OSError:
+        return "unknown"
+
+
+class P2PService:
+    """Run the runner's libp2p peer in its own thread with its own trio loop."""
+
+    def __init__(self, settings: OrchestratorSettings, board: KanbanBoardService, log: LogSink) -> None:
+        self.board = board
+        self.log = log
+        self.relays = list(dict.fromkeys(settings.p2p_relays))
+        self.configured = settings.p2p_enabled and bool(self.relays)
+        self.keys = P2PKeyStore(os.path.join(board.paths.root, P2P_STATE_DIRECTORY))
+        self.rpc = KanbanRpcHandler(board, lambda: self.keys.runner_peer_id)
+        self._lock = threading.Lock()
+        self._relay_states: dict[str, tuple[str, str | None]] = {}
+        self._sessions: dict[int, tuple[str, object, object]] = {}
+        self._thread: threading.Thread | None = None
+        self._trio_token: object | None = None
+        self._root_scope: object | None = None
+        self._stop_requested = threading.Event()
+        self._status: dict[str, object] = {
+            "enabled": self.configured,
+            "state": "disabled",
+            "error": None,
+            "peerId": None,
+            "relays": list(self.relays),
+            "circuitAddrs": [],
+            "pairingAvailable": False,
+            "pairingUri": None,
+            "connectedClients": 0,
+            "updatedAtUtc": utc_now_iso(),
+        }
+        self._host: object | None = None
+
+    def status(self) -> dict[str, object]:
+        """The full object written to pairing.json, including the pairing secret."""
+        with self._lock:
+            return dict(self._status, relays=list(self._status["relays"]), circuitAddrs=list(self._status["circuitAddrs"]))
+
+    def public_status(self) -> dict[str, object]:
+        """The localhost status endpoint's p2p object: no pairingUri, nothing derived from client.key."""
+        status = self.status()
+        status.pop("pairingUri", None)
+        return status
+
+    def start(self) -> None:
+        if not self.configured:
+            self._publish(state="disabled", error=None)
+            return
+        if importlib.util.find_spec("libp2p") is None:
+            self._publish(
+                state="unavailable",
+                error=f"The libp2p Python package is not installed; run `{P2P_INSTALL_HINT}` for mobile access.",
+            )
+            self.log.warn(f"Mobile access is configured but libp2p is missing. Run `{P2P_INSTALL_HINT}`.")
+            return
+        groups = self.relay_groups()
+        bad = [relay for relay in self.relays if relay_peer_id(relay) is None]
+        if bad:
+            self.log.warn(f"Ignoring relay addresses without /p2p/<relay id>: {', '.join(bad)}")
+        undialable = sorted({relay_peer_id(relay) for relay in self.relays if relay_peer_id(relay)} - set(groups))
+        if undialable:
+            self.log.warn(f"No TCP address configured for relay {', '.join(undialable)}; the runner dials relays over TCP.")
+        if not groups:
+            self._publish(state="error", error="No relay address includes /p2p/<relay peer id> and a /tcp/ port.")
+            return
+        try:
+            self.keys.load()
+            if ensure_gitignore_entry(self.board.paths.gitignore_path, f"{P2P_STATE_DIRECTORY}/"):
+                self.log.info(f"Added {P2P_STATE_DIRECTORY}/ to {self.board.paths.gitignore_path}")
+        except (OSError, ValueError) as exc:
+            self._publish(state="error", error=f"Could not load P2P keys: {exc}")
+            self.log.error(f"Could not load P2P keys: {exc}")
+            return
+        self._publish(state="connecting", error=None, **self._pairing_fields())
+        self.log.info(f"Mobile access peer id {self.keys.runner_peer_id}; relays: {', '.join(self.relays)}")
+        self._thread = threading.Thread(target=self._thread_main, name="kanban-p2p", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        thread = self._thread
+        if thread is None:
+            return
+        # The network thread checks this flag as soon as its cancel scope exists, so a stop that
+        # arrives while libp2p is still importing (several seconds) is not lost.
+        self._stop_requested.set()
+        token, scope = self._trio_token, self._root_scope
+        if token is not None and scope is not None:
+            try:
+                import trio
+
+                trio.from_thread.run_sync(scope.cancel, trio_token=token)
+            except Exception:
+                pass
+            thread.join(timeout=5.0)
+        else:
+            # Still importing: nothing to cancel yet. The daemon thread cancels itself once it
+            # reaches its scope, or ends with the process; do not hold up Ctrl+C for the import.
+            thread.join(timeout=0.5)
+        self._thread = None
+
+    def relay_groups(self) -> dict[str, list[str]]:
+        """Relay peer id -> TCP addresses to dial, in configured order."""
+        groups: dict[str, list[str]] = {}
+        for relay in self.relays:
+            peer = relay_peer_id(relay)
+            if peer is None:
+                continue
+            addresses = groups.setdefault(peer, [])
+            if "/tcp/" in relay and "/ws" not in relay and "/tls" not in relay:
+                addresses.append(re.sub(r"/(?:p2p|ipfs)/[^/]+/?$", "", relay))
+        return {peer: addresses for peer, addresses in groups.items() if addresses}
+
+    def _pairing_fields(self) -> dict[str, object]:
+        peer_id = self.keys.runner_peer_id
+        client_key = self.keys.client_key_bytes
+        if not peer_id or client_key is None:
+            return {"peerId": peer_id, "circuitAddrs": [], "pairingAvailable": False, "pairingUri": None}
+        circuits = [p2p_circuit_address(relay, peer_id) for relay in self.relays if relay_peer_id(relay)]
+        return {
+            "peerId": peer_id,
+            "circuitAddrs": circuits,
+            "pairingAvailable": bool(circuits),
+            "pairingUri": build_pairing_uri(self.board.board_name, peer_id, circuits, client_key),
+        }
+
+    def _publish(self, **changes: object) -> None:
+        with self._lock:
+            updated = dict(self._status, **changes)
+            if updated == self._status:
+                return
+            updated["updatedAtUtc"] = utc_now_iso()
+            self._status = updated
+            snapshot = dict(updated)
+            if not os.path.isdir(self.keys.directory):
+                return
+            try:
+                with tempfile.NamedTemporaryFile(
+                    "w", encoding=ENCODING, newline="\n", dir=self.keys.directory,
+                    prefix=".pairing-", suffix=".tmp", delete=False,
+                ) as staged:
+                    json.dump(snapshot, staged, indent=2)
+                    staged.write("\n")
+                if not IS_WINDOWS:
+                    os.chmod(staged.name, 0o600)
+                os.replace(staged.name, self.keys.pairing_path)
+            except OSError as exc:
+                self.log.warn(f"Could not write {self.keys.pairing_path}: {exc}")
+
+    def _set_relay_state(self, relay: str, state: str, error: str | None) -> None:
+        with self._lock:
+            previous = self._relay_states.get(relay)
+            self._relay_states[relay] = (state, error)
+            states = list(self._relay_states.values())
+        if previous != (state, error):
+            message = f"P2P relay {relay}: {state}" + (f" ({error})" if error else "")
+            (self.log.warn if state == "error" else self.log.info)(message)
+        if any(item[0] == "reserved" for item in states):
+            self._publish(state="reserved", error=None)
+        elif any(item[0] == "error" for item in states):
+            self._publish(state="error", error=next(item[1] for item in states if item[0] == "error"))
+        else:
+            self._publish(state="connecting", error=None)
+
+    def _update_clients(self) -> None:
+        with self._lock:
+            count = len(self._sessions)
+        self._publish(connectedClients=count)
+
+    def _thread_main(self) -> None:
+        try:
+            import trio
+        except ImportError as exc:
+            self._publish(state="unavailable", error=f"{exc}; run `{P2P_INSTALL_HINT}`.")
+            return
+        try:
+            trio.run(self._network_main)
+        except ImportError as exc:
+            self._publish(state="unavailable", error=f"Could not import libp2p ({exc}); run `{P2P_INSTALL_HINT}`.")
+            self.log.error(f"Could not import libp2p: {exc}")
+        except BaseException as exc:  # noqa: BLE001 - the runner must survive network thread failures
+            self._publish(state="error", error=f"P2P stopped: {describe_p2p_error(exc)}")
+            self.log.error(f"P2P thread stopped: {describe_p2p_error(exc)}")
+
+    async def _network_main(self) -> None:
+        import logging
+
+        import trio
+        from libp2p import new_host
+        from libp2p.crypto.ed25519 import Ed25519PrivateKey
+        from libp2p.crypto.keys import KeyPair
+        from libp2p.crypto.x25519 import create_new_key_pair as create_x25519_key_pair
+        from libp2p.relay.circuit_v2.protocol import CircuitV2Protocol
+        from libp2p.security.noise.transport import PROTOCOL_ID as NOISE_PROTOCOL_ID
+        from libp2p.security.noise.transport import Transport as NoiseTransport
+        from libp2p.stream_muxer.yamux.yamux import PROTOCOL_ID as YAMUX_PROTOCOL_ID
+        from libp2p.stream_muxer.yamux.yamux import Yamux
+        from libp2p.tools.anyio_service import background_trio_service
+
+        library_log = logging.getLogger("libp2p")
+        if not library_log.handlers:
+            handler = logging.FileHandler(os.path.join(self.board.paths.logs_root, "p2p.log"), encoding=ENCODING)
+            handler.setFormatter(logging.Formatter("[%(asctime)s] %(levelname)s %(name)s %(message)s"))
+            handler.setLevel(logging.WARNING)
+            library_log.addHandler(handler)
+            library_log.setLevel(logging.WARNING)
+            library_log.propagate = False
+
+        private_key = Ed25519PrivateKey.from_bytes(self.keys.runner_seed)
+        key_pair = KeyPair(private_key, private_key.get_public_key())
+        noise = NoiseTransport(key_pair, noise_privkey=create_x25519_key_pair().private_key)
+        host = new_host(
+            key_pair=key_pair,
+            sec_opt={NOISE_PROTOCOL_ID: noise},
+            muxer_opt={YAMUX_PROTOCOL_ID: Yamux},
+        )
+        if host.get_id().to_base58() != self.keys.runner_peer_id:
+            raise RuntimeError("libp2p derived a different runner peer id")
+        self._host = host
+        host.set_stream_handler(P2P_RPC_PROTOCOL, self._handle_rpc_stream)
+        # Accepts /libp2p/circuit/relay/0.2.0/stop CONNECT, answers STATUS OK, and upgrades the
+        # relayed stream with Noise + Yamux like a direct inbound connection.
+        stop_protocol = CircuitV2Protocol(host, allow_hop=False)
+        with trio.CancelScope() as scope:
+            self._root_scope = scope
+            self._trio_token = trio.lowlevel.current_trio_token()
+            if self._stop_requested.is_set():
+                scope.cancel()
+            async with host.run(listen_addrs=[]):
+                async with background_trio_service(stop_protocol):
+                    async with trio.open_nursery() as nursery:
+                        for peer, addresses in self.relay_groups().items():
+                            nursery.start_soon(self._relay_loop, host, peer, addresses)
+                        nursery.start_soon(self._key_watch_loop, host)
+
+    async def _relay_loop(self, host: object, peer: str, addresses: list[str]) -> None:
+        import multiaddr
+        import trio
+        from libp2p.peer.id import ID
+        from libp2p.peer.peerinfo import PeerInfo
+
+        backoff = 1.0
+        while True:
+            relay_id = None
+            try:
+                with self._lock:
+                    retrying = self._relay_states.get(peer, ("", None))[0] == "error"
+                if not retrying:
+                    # Keep reporting the last error while retrying, as docs/p2p.md describes.
+                    self._set_relay_state(peer, "connecting", None)
+                relay_id = ID.from_base58(peer)
+                info = PeerInfo(relay_id, [multiaddr.Multiaddr(address) for address in addresses])
+                # This loop has its own backoff: do not let the swarm's 60 s negative dial cache delay
+                # the reservation after a relay restart.
+                unblock = getattr(host.get_network(), "unblock_peer", None)
+                if callable(unblock):
+                    unblock(relay_id)
+                with trio.fail_after(P2P_RELAY_DIAL_TIMEOUT_SECONDS):
+                    await host.connect(info)
+                expire = await self._reserve(host, relay_id)
+                self._set_relay_state(peer, "reserved", None)
+                backoff = 1.0
+                while True:
+                    ttl = expire - time.time()
+                    refresh_at = time.monotonic() + min(max(ttl / 2, 5.0), P2P_MAX_REFRESH_SECONDS)
+                    while time.monotonic() < refresh_at:
+                        await trio.sleep(min(P2P_RELAY_CHECK_SECONDS, max(refresh_at - time.monotonic(), 0.05)))
+                        if not self._is_connected(host, relay_id):
+                            raise ConnectionError("relay connection closed")
+                    expire = await self._reserve(host, relay_id)
+            except Exception as exc:  # noqa: BLE001 - retried with backoff
+                self._set_relay_state(peer, "error", describe_p2p_error(exc))
+                try:
+                    if relay_id is not None:
+                        with trio.move_on_after(5):
+                            await host.disconnect(relay_id)
+                except Exception:
+                    pass
+                await trio.sleep(backoff)
+                backoff = min(backoff * 2, P2P_MAX_BACKOFF_SECONDS)
+
+    @staticmethod
+    def _is_connected(host: object, peer: object) -> bool:
+        connections = host.get_network().connections.get(peer) or []
+        if not isinstance(connections, list):
+            connections = [connections]
+        return any(not getattr(connection, "is_closed", False) for connection in connections)
+
+    async def _reserve(self, host: object, relay_id: object) -> int:
+        import trio
+        from libp2p.relay.circuit_v2.pb.circuit_pb2 import HopMessage
+        from libp2p.relay.circuit_v2.utils import read_delimited_msg
+
+        with trio.fail_after(P2P_RELAY_REQUEST_TIMEOUT_SECONDS):
+            stream = await host.new_stream(relay_id, [P2P_HOP_PROTOCOL])
+            try:
+                request = HopMessage(type=HopMessage.RESERVE).SerializeToString()
+                await stream.write(encode_uvarint(len(request)) + request)
+                response = await read_delimited_msg(stream, HopMessage)
+            finally:
+                with trio.move_on_after(2):
+                    await stream.close()
+        status = response.status if response.HasField("status") else 0
+        if response.type != HopMessage.STATUS or status != P2P_HOP_STATUS_OK:
+            raise ConnectionError(f"relay refused the reservation ({P2P_HOP_STATUS_NAMES.get(status, status)})")
+        expire = int(response.reservation.expire) if response.HasField("reservation") else 0
+        duration = response.limit.duration if response.HasField("limit") else 0
+        data = response.limit.data if response.HasField("limit") else 0
+        if (duration and duration < 24 * 3600) or (data and data < 1 << 30):
+            self.log.warn(
+                f"Relay {relay_id} limits relayed connections to {response.limit.duration or 'unlimited'} s and "
+                f"{response.limit.data or 'unlimited'} bytes; long board sessions may reconnect."
+            )
+        return expire or int(time.time()) + 3600
+
+    async def _key_watch_loop(self, host: object) -> None:
+        import trio
+        from libp2p.peer.id import ID
+
+        while True:
+            await trio.sleep(P2P_KEY_CHECK_SECONDS)
+            try:
+                previous = await trio.to_thread.run_sync(self.keys.refresh_client)
+            except (OSError, ValueError) as exc:
+                self.log.warn(f"Could not reload {self.keys.client_key_path}: {exc}")
+                continue
+            if previous is None:
+                continue
+            self._publish(**self._pairing_fields())
+            self.log.info(f"P2P pairing rotated; new client peer id {self.keys.client_peer_id}.")
+            with self._lock:
+                stale = [scope for peer, scope, _connection in self._sessions.values() if peer == previous]
+            for scope in stale:
+                scope.cancel()
+            try:
+                with trio.move_on_after(5):
+                    await host.disconnect(ID.from_base58(previous))
+            except Exception:
+                pass
+
+    async def _handle_rpc_stream(self, stream: object) -> None:
+        import trio
+
+        peer = stream.muxed_conn.peer_id.to_base58()
+        if peer != self.keys.client_peer_id:
+            self.log.warn(f"Rejected P2P RPC stream from unpaired peer {peer}.")
+            with trio.move_on_after(2):
+                await stream.reset()
+            return
+        write_lock = trio.Lock()
+        key = id(stream)
+        connection = stream.muxed_conn
+        try:
+            with trio.CancelScope() as scope:
+                with self._lock:
+                    # A reconnecting client supersedes its sessions on older (possibly half-open) connections.
+                    superseded = [
+                        (old_scope, old_connection)
+                        for old_peer, old_scope, old_connection in self._sessions.values()
+                        if old_peer == peer and old_connection is not connection
+                    ]
+                    self._sessions[key] = (peer, scope, connection)
+                for old_scope, old_connection in superseded:
+                    old_scope.cancel()
+                    with trio.move_on_after(2):
+                        try:
+                            await old_connection.close()
+                        except Exception:
+                            pass
+                self._update_clients()
+                self.log.info(f"P2P client {peer} connected.")
+                async with trio.open_nursery() as nursery:
+                    nursery.start_soon(self._send_board_events, stream, write_lock)
+                    nursery.start_soon(self._probe_client, stream.muxed_conn.peer_id, nursery.cancel_scope)
+                    decoder = RpcFrameDecoder()
+                    while True:
+                        try:
+                            data = await stream.read(65536)
+                        except Exception:
+                            break
+                        if not data:
+                            break
+                        for message in decoder.feed(data):
+                            nursery.start_soon(self._answer, stream, write_lock, message)
+                    nursery.cancel_scope.cancel()
+        except RpcFrameError as exc:
+            self.log.warn(f"Closing P2P stream from {peer}: {exc}")
+        except Exception as exc:  # noqa: BLE001 - a broken client stream must not stop the peer
+            self.log.warn(f"P2P stream from {peer} ended: {describe_p2p_error(exc)}")
+        finally:
+            with self._lock:
+                self._sessions.pop(key, None)
+            self._update_clients()
+            self.log.info(f"P2P client {peer} disconnected.")
+            with trio.move_on_after(2) as cleanup:
+                cleanup.shield = True
+                try:
+                    await stream.close()
+                except Exception:
+                    pass
+
+    async def _probe_client(self, peer: object, session_scope: object) -> None:
+        """Drop half-open relayed connections.
+
+        A relay may keep the stop stream open after the client vanished, and py-libp2p's Yamux
+        does not act on missing pongs. Any multistream answer to a ping stream (even "na")
+        proves the client is alive; only a timeout or a dead connection ends the session.
+        """
+        import trio
+
+        failures = 0
+        while True:
+            await trio.sleep(P2P_CLIENT_PROBE_SECONDS)
+            alive = False
+            with trio.move_on_after(P2P_CLIENT_PROBE_TIMEOUT_SECONDS):
+                try:
+                    probe = await self._host.new_stream(peer, [P2P_PING_PROTOCOL])
+                    payload = os.urandom(32)
+                    await probe.write(payload)
+                    echoed = b""
+                    while len(echoed) < 32:
+                        chunk = await probe.read(32 - len(echoed))
+                        if not chunk:
+                            break
+                        echoed += chunk
+                    alive = True
+                    with trio.move_on_after(2):
+                        await probe.close()
+                except Exception:
+                    alive = self._is_connected(self._host, peer)
+            failures = 0 if alive else failures + 1
+            if failures >= 2:
+                self.log.warn(f"P2P client {peer} stopped answering; closing its connection.")
+                with trio.move_on_after(5):
+                    try:
+                        await self._host.disconnect(peer)
+                    except Exception:
+                        pass
+                session_scope.cancel()
+                return
+
+    async def _answer(self, stream: object, write_lock: object, message: object) -> None:
+        import trio
+
+        response = await trio.to_thread.run_sync(self.rpc.handle, message)
+        if response is not None:
+            await self._send(stream, write_lock, response)
+
+    @staticmethod
+    async def _send(stream: object, write_lock: object, message: dict[str, object]) -> None:
+        try:
+            frame = encode_rpc_frame(message)
+        except RpcFrameError as exc:
+            frame = encode_rpc_frame({"id": message.get("id"), "error": {"code": "internal", "message": str(exc)}})
+        async with write_lock:
+            await stream.write(frame)
+
+    async def _send_board_events(self, stream: object, write_lock: object) -> None:
+        import trio
+
+        revision = await trio.to_thread.run_sync(self.board.revision)
+        while True:
+            await trio.sleep(P2P_BOARD_POLL_SECONDS)
+            current = await trio.to_thread.run_sync(self.board.revision)
+            if current != revision:
+                revision = current
+                await self._send(stream, write_lock, {"event": "board.changed", "data": {"revision": current}})
+
+
+def describe_p2p_error(exc: BaseException) -> str:
+    nested = getattr(exc, "exceptions", None)
+    if isinstance(nested, (list, tuple)) and nested:
+        return "; ".join(describe_p2p_error(item) for item in nested)
+    text = str(exc).strip()
+    name = type(exc).__name__
+    if name == "TooSlowError":
+        return "timed out"
+    return f"{name}: {text}" if text else name
+
+
+def run_agent_worker(request_path: Path) -> None:
+    log = LogSink(str(request_path.with_suffix(".log")), echo=False)
+    locked = False
+    try:
+        with request_path.open("r+b", buffering=0) as handle:
+            locked = try_lock_file(handle)
+            if not locked:
+                raise RuntimeError(f"Agent worker request is already claimed: {request_path}")
+            if worker_request_expired(handle):
+                raise RuntimeError(f"Agent worker request expired before launch: {request_path}")
+            agent, values = read_worker_request(handle)
+            values["codex_mode"] = CodexMode(values["codex_mode"])
+            values["default_agent"] = parse_default_agent(values["default_agent"])
+            values["default_models"] = parse_default_model_settings(
+                values["default_models"], str(request_path)
+            )
+            orchestrator = TaskOrchestrator(OrchestratorSettings(**values), log=log)
+            orchestrator.run_agent(agent)
+    except Exception as exc:
+        log.error(f"Agent worker failed for `{request_path}` with {type(exc).__name__}: {exc}")
+        raise
+    finally:
+        if locked:
+            remove_worker_request(request_path, log)
+
+
 def main(argv: Sequence[str]) -> int:
+    if len(argv) == 2 and argv[0] == "--agent-worker":
+        run_agent_worker(Path(argv[1]))
+        return 0
     settings = OrchestratorSettings.parse(argv, os.getcwd())
     runner = TaskOrchestrator(settings)
     runner.run()

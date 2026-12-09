@@ -1,0 +1,6 @@
+<Solution>
+  <Folder Name="/mobile/">
+    <Project Path="Kanban.Mobile.csproj" />
+    <Project Path="../Kanban.Mobile.Core/Kanban.Mobile.Core.csproj" />
+  </Folder>
+</Solution>

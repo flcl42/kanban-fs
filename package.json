@@ -98,6 +98,16 @@
         "category": "AI Kanban"
       },
       {
+        "command": "kanban.showPairingQr",
+        "title": "Show Mobile Pairing QR Code",
+        "category": "AI Kanban"
+      },
+      {
+        "command": "kanban.resetPairing",
+        "title": "Reset Mobile Pairing",
+        "category": "AI Kanban"
+      },
+      {
         "command": "kanban.resumeAgent",
         "title": "Connect Agent",
         "category": "AI Kanban"
@@ -167,6 +177,21 @@
           "default": true,
           "scope": "application",
           "description": "Show a Kanban board warning panel when no runner status endpoint is detected for the board."
+        },
+        "kanban.p2p.enabled": {
+          "type": "boolean",
+          "default": true,
+          "scope": "application",
+          "description": "Enable mobile access to Kanban boards through a libp2p relay. Set to false to stop the runner from connecting to the relays in kanban.p2p.relays."
+        },
+        "kanban.p2p.relays": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "scope": "application",
+          "markdownDescription": "Libp2p circuit relay v2 multiaddrs (each including the relay's `/p2p/<peer id>`) that the Kanban runner reserves a slot on so the mobile app can reach it. Run the relay from `p2p/relay` and copy the addresses it prints. Empty disables mobile access. Example: `/ip4/203.0.113.7/tcp/4001/p2p/12D3KooWExampleRelayPeerId`. Use **AI Kanban: Show Mobile Pairing QR Code** to pair a phone."
         },
         "kanban.runner.command": {
           "type": "string",
@@ -465,8 +490,8 @@
     "watch": "tsc -watch -p ./",
     "package:vsix": "npm test && vsce package",
     "publish:marketplace": "npm test && vsce publish",
-    "test": "npm run compile && npm run test:runner && npm run test:webview && npm run test:task-links && npm run test:model-completions && npm run test:tag-completions && npm run test:file-names && npm run test:board-config && npm run test:new-card && npm run test:fast-move-path",
-    "test:runner": "python -m py_compile runner.py && python scripts/test-runner-metadata.py",
+    "test": "npm run compile && npm run test:runner && npm run test:webview && npm run test:task-links && npm run test:model-completions && npm run test:tag-completions && npm run test:file-names && npm run test:board-config && npm run test:new-card && npm run test:fast-move-path && npm run test:qr-code && npm run test:p2p-pairing",
+    "test:runner": "python -m py_compile runner.py && python scripts/test-runner-metadata.py && python scripts/test-runner-lifecycle.py && python scripts/test-runner-p2p.py",
     "test:board-config": "node scripts/test-board-config.js",
     "test:new-card": "node scripts/test-new-card.js",
     "test:webview": "node scripts/smoke-webview.js",
@@ -474,7 +499,9 @@
     "test:model-completions": "node scripts/test-model-completions.js",
     "test:tag-completions": "node scripts/test-tag-completions.js",
     "test:file-names": "node scripts/test-file-names.js",
-    "test:fast-move-path": "node scripts/test-fast-move-path.js"
+    "test:fast-move-path": "node scripts/test-fast-move-path.js",
+    "test:qr-code": "node scripts/test-qr-code.js",
+    "test:p2p-pairing": "node scripts/test-p2p-pairing.js"
   },
   "devDependencies": {
     "@types/markdown-it": "^13.0.7",

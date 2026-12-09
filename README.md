@@ -105,6 +105,17 @@ Runner prerequisites:
 
 Use `kanban.defaultAgent` to choose `auto`, `claude`, `codex`, `opencode`, `oc`, `kimi`, `deepseek`, `devin`, or `manual`. Use `auto` to auto-detect Claude first, then Codex, then opencode, then Kimi, then DeepSeek, then Devin. Use `manual` when new backlog cards should be user-managed unless they explicitly request an agent. Use `kanban.claudeExecutable`, `kanban.codexExecutable`, `kanban.opencodeExecutable`, `kanban.kimiExecutable`, `kanban.deepseekExecutable`, or `kanban.devinExecutable` if an executable has a different name or path. You can hide runner warnings from the panel if you want a board-only workflow. The setting is `kanban.runnerPanel.enabled`.
 
+## Mobile access
+
+The Android app can load a board, move and create cards, and reply to cards through a libp2p circuit relay, so no inbound port has to be opened on your machine. The runner must be started with a relay configured.
+
+1. Run the relay from `p2p/relay` on a host both your machine and phone can reach, and note the multiaddrs it prints (for example `/ip4/203.0.113.7/tcp/4001/p2p/12D3KooW...`).
+2. Put them into `kanban.p2p.relays` (`kanban.p2p.enabled` turns the feature off). The runner needs the `libp2p` Python package: `pip install libp2p`.
+3. Start (or restart) the runner, then run `AI Kanban: Show Mobile Pairing QR Code` or click `Mobile` in the board toolbar.
+4. Scan the code with the phone camera or the app's scanner.
+
+The code contains a key that grants full access to the board; do not share it. `AI Kanban: Reset Mobile Pairing` revokes it and issues a new one. See [docs/p2p.md](docs/p2p.md) for the protocol and pairing details.
+
 ## Runner Task Format
 
 Runner cards use normal Markdown plus a few properties:
@@ -147,6 +158,8 @@ The details pane shows recent agent output for Codex, Claude, opencode, Kimi, or
 - `kanban.deepseekExecutable` controls the Deep Code executable used by the runner and DeepSeek resume-agent terminals. Defaults to `deepcode`.
 - `kanban.devinExecutable` controls the Devin CLI executable used by the runner and Devin resume-agent terminals. Defaults to `devin`.
 - `kanban.runnerPanel.enabled` shows or hides the optional runner warning panel.
+- `kanban.p2p.relays` lists the libp2p relay multiaddrs (with `/p2p/<peer id>`) the runner uses for mobile access. Empty disables it.
+- `kanban.p2p.enabled` turns mobile access off without clearing the relay list. Defaults to `true`.
 - `kanban.runner.command` controls the command used to start the runner.
 - `kanban.runner.args` controls runner startup arguments and supports `${runnerScript}`, `${runnerRoot}`, `${kanbanDir}`, `${workspaceFolder}`, `${defaultAgent}`, `${codexExecutable}`, `${claudeExecutable}`, `${opencodeExecutable}`, `${kimiExecutable}`, `${deepseekExecutable}`, and `${devinExecutable}`.
 

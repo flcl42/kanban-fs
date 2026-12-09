@@ -53,6 +53,18 @@ import {
   getTagValueCompletionContext,
 } from "./tag-completions";
 import { makeUniqueFileName, slugifyFileName } from "./file-names";
+import { encodeQr, renderQrSvg } from "./qr-code";
+import {
+  buildPairingView,
+  getP2pRunnerArgs,
+  normalizeP2pStatus,
+  normalizeRelayList,
+  P2P_CLIENT_KEY_FILE_NAME,
+  P2P_PAIRING_FILE_NAME,
+  P2P_STATE_DIR_NAME,
+  type P2pStatus,
+  type PairingView,
+} from "./p2p-pairing";
 
 type CardProperty = TaskProperty & {
   action: TaskPropertyAction | null;
@@ -144,6 +156,7 @@ type RunnerToolStatuses = Record<string, RunnerToolStatus>;
 type RunnerStatusProbe = {
   port: number;
   activeAgentCount?: number;
+  p2p?: P2pStatus | null;
 };
 
 type AgentKind = "claude" | "codex" | "kimi" | "deepseek" | "opencode" | "devin";
@@ -183,6 +196,11 @@ const CREATE_BOARD_WITH_RUNNER_COMMAND = "kanban.createBoardWithRunner";
 const INITIALIZE_RUNNER_COMMAND = "kanban.initializeRunner";
 const REPLACE_RUNNER_COMMAND = "kanban.replaceRunner";
 const INITIALIZE_TEMPLATE_COMMAND = "kanban.initializeTemplate";
+const SHOW_PAIRING_QR_COMMAND = "kanban.showPairingQr";
+const RESET_PAIRING_COMMAND = "kanban.resetPairing";
+const P2P_RELAYS_SETTING = "p2p.relays";
+const P2P_ENABLED_SETTING = "p2p.enabled";
+const PAIRING_REFRESH_MS = 2000;
 const KANBAN_CONFIGURATION_SECTION = "kanban";
 const DETAILS_PANE_WIDTH_SETTING = "detailsPaneWidth";
 const DETAILS_PANE_VISIBLE_SETTING = "detailsPane.visible";
@@ -335,6 +353,12 @@ export function activate(context: vscode.ExtensionContext) {
     ),
     vscode.commands.registerCommand(INITIALIZE_TEMPLATE_COMMAND, async (target?: vscode.Uri) =>
       provider.initializeTemplate(target)
+    ),
+    vscode.commands.registerCommand(SHOW_PAIRING_QR_COMMAND, async (target?: vscode.Uri) =>
+      provider.showPairingQr(target)
+    ),
+    vscode.commands.registerCommand(RESET_PAIRING_COMMAND, async (target?: vscode.Uri) =>
+      provider.resetPairing(target)
     ),
     vscode.window.registerCustomEditorProvider("kanban.board", provider, {
       webviewOptions: { retainContextWhenHidden: true },
@@ -1146,6 +1170,7 @@ class KanbanEditorProvider implements vscode.CustomEditorProvider {
   private readonly deepseekSessionFiles = new Map<string, CodexSessionFile | null>();
   private readonly opencodeSessions = new Map<string, OpencodeSessionInfo | null>();
   private readonly runnerLaunches = new Map<string, number>();
+  private readonly pairingPanels = new Map<string, vscode.WebviewPanel>();
   private readonly context: vscode.ExtensionContext;
   private readonly onDidChangeCustomDocumentEmitter =
     new vscode.EventEmitter<vscode.CustomDocumentContentChangeEvent<vscode.CustomDocument>>();
@@ -1818,6 +1843,10 @@ class KanbanEditorProvider implements vscode.CustomEditorProvider {
           const errorMessage = error instanceof Error ? error.message : String(error);
           await sendRunnerStatus(`Failed to replace runner: ${errorMessage}`);
         }
+        return;
+      }
+      if (message?.type === "showPairingQr") {
+        await this.showPairingQr(document.uri);
         return;
       }
       if (message?.type === "hideRunnerPanel") {
@@ -3359,6 +3388,22 @@ class KanbanEditorProvider implements vscode.CustomEditorProvider {
     return executable || DEFAULT_DEVIN_EXECUTABLE;
   }
 
+  private getP2pRelaysSetting(): string[] {
+    return normalizeRelayList(
+      vscode.workspace
+        .getConfiguration(KANBAN_CONFIGURATION_SECTION)
+        .get<unknown>(P2P_RELAYS_SETTING, [])
+    );
+  }
+
+  private getP2pEnabledSetting(): boolean {
+    return (
+      vscode.workspace
+        .getConfiguration(KANBAN_CONFIGURATION_SECTION)
+        .get<boolean>(P2P_ENABLED_SETTING, true) !== false
+    );
+  }
+
   private getDefaultAgentSetting(resource?: vscode.Uri): string {
     const value = vscode.workspace
       .getConfiguration(KANBAN_CONFIGURATION_SECTION, resource)
@@ -3676,6 +3721,27 @@ class KanbanEditorProvider implements vscode.CustomEditorProvider {
     const args = this.getRunnerArgsSetting().map((arg) =>
       this.expandRunnerTokens(arg, paths)
     );
+    const p2pArgs = getP2pRunnerArgs(
+      args,
+      this.getP2pEnabledSetting(),
+      this.getP2pRelaysSetting()
+    );
+    if (p2pArgs.length > 0) {
+      const required = p2pArgs[0];
+      const localScript =
+        paths.localRunnerScript && args.includes(paths.localRunnerScript)
+          ? Buffer.from(
+              await vscode.workspace.fs.readFile(vscode.Uri.file(paths.localRunnerScript))
+            ).toString("utf8")
+          : null;
+      if (localScript === null || localScript.includes(required)) {
+        args.push(...p2pArgs);
+      } else if (required === "--p2p-relay") {
+        throw new Error(
+          `Local runner does not support ${required}: ${paths.localRunnerScript}. Use "AI Kanban: Replace Runner with Bundled Version" first.`
+        );
+      }
+    }
     if (
       paths.localRunnerScript &&
       args.includes(paths.localRunnerScript) &&
@@ -3725,6 +3791,317 @@ class KanbanEditorProvider implements vscode.CustomEditorProvider {
       });
     });
     this.runnerLaunches.set(normalizeMovePath(paths.runnerRoot), Date.now());
+  }
+
+  async showPairingQr(target?: vscode.Uri): Promise<void> {
+    const kanbanUri = await this.resolveExistingBoardTarget(
+      target,
+      "Select a board to pair with the mobile app"
+    );
+    if (!kanbanUri) {
+      return;
+    }
+    if (kanbanUri.scheme !== "file") {
+      vscode.window.showWarningMessage("Mobile pairing is only available for local file boards.");
+      return;
+    }
+
+    const paths = this.getRunnerTokenPaths(kanbanUri);
+    const rootKey = normalizeMovePath(paths.runnerRoot);
+    const boardName = path.basename(paths.runnerRoot) || paths.runnerRoot;
+    const existing = this.pairingPanels.get(rootKey);
+    if (existing) {
+      existing.reveal(existing.viewColumn ?? vscode.ViewColumn.Active);
+      return;
+    }
+
+    const panel = vscode.window.createWebviewPanel(
+      "kanban.pairing",
+      `Mobile Pairing: ${boardName}`,
+      vscode.ViewColumn.Active,
+      { enableScripts: true, retainContextWhenHidden: true }
+    );
+    this.pairingPanels.set(rootKey, panel);
+    panel.webview.html = this.getPairingHtml(panel.webview);
+
+    let latestUri = "";
+    let lastQrSource = "";
+    let lastQrSvg = "";
+    let refreshing = false;
+    const refresh = async () => {
+      if (refreshing || !panel.visible) {
+        return;
+      }
+      refreshing = true;
+      try {
+        const view = await this.readPairingView(paths.runnerRoot);
+        latestUri = view.pairingUri;
+        let qrSvg = "";
+        let qrError = "";
+        if (view.pairingUri) {
+          if (view.pairingUri !== lastQrSource) {
+            try {
+              lastQrSvg = renderQrSvg(encodeQr(view.pairingUri, { ecc: "M" }), { border: 2 });
+            } catch (error) {
+              lastQrSvg = "";
+              qrError = error instanceof Error ? error.message : String(error);
+            }
+            lastQrSource = view.pairingUri;
+          }
+          qrSvg = lastQrSvg;
+          if (!qrSvg && !qrError) {
+            qrError = "The pairing link is too long to show as a QR code. Copy the link instead.";
+          }
+        }
+        void panel.webview.postMessage({
+          type: "pairing",
+          boardName,
+          qrSvg,
+          qrError,
+          kind: view.kind,
+          headline: view.headline,
+          detail: view.detail,
+          stale: view.stale,
+          canStartRunner: view.canStartRunner,
+          canCopy: Boolean(view.pairingUri),
+          openSetting: view.openSetting,
+          state: view.status?.state ?? "",
+          error: view.status?.error ?? "",
+          relays: view.status?.relays ?? [],
+          connectedClients: view.status?.connectedClients ?? 0,
+          updatedAtUtc: view.status?.updatedAtUtc ?? "",
+        });
+      } finally {
+        refreshing = false;
+      }
+    };
+
+    const timer = setInterval(() => void refresh(), PAIRING_REFRESH_MS);
+    const settingsListener = vscode.workspace.onDidChangeConfiguration((event) => {
+      if (event.affectsConfiguration(`${KANBAN_CONFIGURATION_SECTION}.p2p`)) {
+        void refresh();
+      }
+    });
+    const viewStateListener = panel.onDidChangeViewState(() => void refresh());
+    panel.onDidDispose(() => {
+      clearInterval(timer);
+      settingsListener.dispose();
+      viewStateListener.dispose();
+      if (this.pairingPanels.get(rootKey) === panel) {
+        this.pairingPanels.delete(rootKey);
+      }
+    });
+    panel.webview.onDidReceiveMessage(async (message) => {
+      try {
+        if (message?.type === "ready") {
+          await refresh();
+        } else if (message?.type === "copy") {
+          if (latestUri) {
+            await vscode.env.clipboard.writeText(latestUri);
+            vscode.window.showInformationMessage(
+              "Pairing link copied. Treat it like a password: it grants full access to this board."
+            );
+          }
+        } else if (message?.type === "reset") {
+          await this.resetPairing(kanbanUri);
+          await refresh();
+        } else if (message?.type === "startRunner") {
+          await this.startRunner(kanbanUri, { openInTerminal: false });
+          await refresh();
+        } else if (message?.type === "openSetting") {
+          const setting = String(message.setting ?? "");
+          if (
+            setting === `${KANBAN_CONFIGURATION_SECTION}.${P2P_RELAYS_SETTING}` ||
+            setting === `${KANBAN_CONFIGURATION_SECTION}.${P2P_ENABLED_SETTING}`
+          ) {
+            await vscode.commands.executeCommand("workbench.action.openSettings", setting);
+          }
+        }
+      } catch (error) {
+        vscode.window.showErrorMessage(
+          error instanceof Error ? error.message : String(error ?? "Unknown error")
+        );
+      }
+    });
+  }
+
+  async resetPairing(target?: vscode.Uri): Promise<void> {
+    const kanbanUri = await this.resolveExistingBoardTarget(
+      target,
+      "Select a board whose mobile pairing should be reset"
+    );
+    if (!kanbanUri) {
+      return;
+    }
+    if (kanbanUri.scheme !== "file") {
+      vscode.window.showWarningMessage("Mobile pairing is only available for local file boards.");
+      return;
+    }
+    const paths = this.getRunnerTokenPaths(kanbanUri);
+    const keyUri = vscode.Uri.file(
+      path.join(paths.runnerRoot, P2P_STATE_DIR_NAME, P2P_CLIENT_KEY_FILE_NAME)
+    );
+    if (!(await this.fileExists(keyUri))) {
+      vscode.window.showInformationMessage(
+        "No mobile pairing exists for this board yet. Start the runner with a relay configured to create one."
+      );
+      return;
+    }
+    const confirmation = await vscode.window.showWarningMessage(
+      "Reset mobile pairing? Every paired phone loses access and must scan the new QR code.",
+      { modal: true },
+      "Reset pairing"
+    );
+    if (confirmation !== "Reset pairing") {
+      return;
+    }
+    await vscode.workspace.fs.delete(keyUri);
+    vscode.window.showInformationMessage(
+      "Mobile pairing reset. The runner creates a new key within a few seconds; show the QR code again to pair."
+    );
+  }
+
+  private async readPairingView(runnerRoot: string): Promise<PairingView> {
+    const probe = await this.probeRunnerStatus(runnerRoot);
+    const launchedAt = this.runnerLaunches.get(normalizeMovePath(runnerRoot));
+    if (probe) {
+      this.runnerLaunches.delete(normalizeMovePath(runnerRoot));
+    }
+    const fileStatus = await this.readPairingFile(runnerRoot);
+    return buildPairingView({
+      settingsRelays: this.getP2pRelaysSetting(),
+      settingsEnabled: this.getP2pEnabledSetting(),
+      runnerRunning: Boolean(probe),
+      runnerLaunching:
+        !probe && launchedAt !== undefined && Date.now() - launchedAt <= RUNNER_LAUNCH_GRACE_MS,
+      runnerStatus: probe?.p2p ?? null,
+      fileStatus,
+    });
+  }
+
+  private async readPairingFile(runnerRoot: string): Promise<P2pStatus | null> {
+    const text = await this.readExistingText(
+      vscode.Uri.file(path.join(runnerRoot, P2P_STATE_DIR_NAME, P2P_PAIRING_FILE_NAME))
+    );
+    if (!text) {
+      return null;
+    }
+    try {
+      return normalizeP2pStatus(JSON.parse(text));
+    } catch {
+      return null;
+    }
+  }
+
+  private getPairingHtml(webview: vscode.Webview): string {
+    const nonce = getNonce();
+    const csp = [
+      "default-src 'none'",
+      "style-src 'nonce-" + nonce + "'",
+      "script-src 'nonce-" + nonce + "'",
+    ].join("; ");
+    const html = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta http-equiv="Content-Security-Policy" content="${csp}">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <style nonce="${nonce}">
+    body { font-family: var(--vscode-font-family); color: var(--vscode-foreground); padding: 16px 24px; max-width: 720px; }
+    h1 { font-size: 1.4em; margin: 0 0 4px; }
+    .headline { font-weight: 600; margin: 4px 0; }
+    .headline.reserved { color: var(--vscode-testing-iconPassed, #3fb950); }
+    .headline.error, .headline.unavailable { color: var(--vscode-errorForeground); }
+    .detail { color: var(--vscode-descriptionForeground); margin: 0 0 16px; }
+    .qr { width: 320px; height: 320px; background: #ffffff; padding: 8px; border-radius: 8px; box-sizing: border-box; }
+    .qr svg { width: 100%; height: 100%; display: block; }
+    .qr.stale { opacity: 0.45; }
+    .qr-wrap[hidden], [hidden] { display: none !important; }
+    .warning { margin: 16px 0; padding: 8px 12px; border-left: 3px solid var(--vscode-editorWarning-foreground, #cca700); background: var(--vscode-inputValidation-warningBackground, rgba(204,167,0,0.1)); }
+    table { border-collapse: collapse; margin: 12px 0; }
+    td { padding: 2px 16px 2px 0; vertical-align: top; }
+    td:first-child { color: var(--vscode-descriptionForeground); white-space: nowrap; }
+    code { font-family: var(--vscode-editor-font-family); word-break: break-all; }
+    .actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
+    button { background: var(--vscode-button-secondaryBackground); color: var(--vscode-button-secondaryForeground); border: 0; padding: 6px 14px; border-radius: 2px; cursor: pointer; font: inherit; }
+    button.primary { background: var(--vscode-button-background); color: var(--vscode-button-foreground); }
+    button:disabled { opacity: 0.5; cursor: default; }
+  </style>
+</head>
+<body>
+  <h1 id="title">Mobile pairing</h1>
+  <div class="headline" id="headline">Loading...</div>
+  <p class="detail" id="detail"></p>
+  <div class="qr-wrap" id="qr-wrap" hidden>
+    <div class="qr" id="qr" role="img" aria-label="Pairing QR code"></div>
+    <p class="detail" id="qr-error" hidden></p>
+  </div>
+  <div class="warning">This code contains a key that grants full access to this board (read, move, create and comment on cards). Do not share it or post a screenshot. Use Reset pairing to revoke it.</div>
+  <table id="info" hidden>
+    <tr data-row="state"><td>State</td><td id="info-state"></td></tr>
+    <tr data-row="error"><td>Error</td><td id="info-error"></td></tr>
+    <tr data-row="relays"><td>Relays</td><td id="info-relays"></td></tr>
+    <tr data-row="clients"><td>Connected clients</td><td id="info-clients"></td></tr>
+    <tr data-row="updated"><td>Updated</td><td id="info-updated"></td></tr>
+  </table>
+  <div class="actions">
+    <button class="primary" id="copy" type="button" disabled>Copy link</button>
+    <button id="start" type="button" hidden>Start runner</button>
+    <button id="setting" type="button" hidden>Open setting</button>
+    <button id="reset" type="button">Reset pairing</button>
+  </div>
+  <script nonce="${nonce}">
+    const vscode = acquireVsCodeApi();
+    const $ = (id) => document.getElementById(id);
+    let openSetting = "";
+    const show = (el, visible) => { el.hidden = !visible; };
+    $("copy").addEventListener("click", () => vscode.postMessage({ type: "copy" }));
+    $("reset").addEventListener("click", () => vscode.postMessage({ type: "reset" }));
+    $("start").addEventListener("click", () => vscode.postMessage({ type: "startRunner" }));
+    $("setting").addEventListener("click", () => vscode.postMessage({ type: "openSetting", setting: "kanban." + openSetting.replace(/^kanban\\./, "") }));
+    window.addEventListener("message", (event) => {
+      const m = event.data;
+      if (!m || m.type !== "pairing") { return; }
+      $("title").textContent = "Mobile pairing: " + m.boardName;
+      const headline = $("headline");
+      headline.textContent = m.headline;
+      headline.className = "headline " + m.kind;
+      $("detail").textContent = m.detail;
+      const hasQr = Boolean(m.qrSvg);
+      show($("qr-wrap"), hasQr || Boolean(m.qrError));
+      show($("qr"), hasQr);
+      $("qr").innerHTML = hasQr ? m.qrSvg : "";
+      $("qr").classList.toggle("stale", Boolean(m.stale));
+      $("qr-error").textContent = m.qrError || "";
+      show($("qr-error"), Boolean(m.qrError));
+      $("copy").disabled = !m.canCopy;
+      show($("start"), Boolean(m.canStartRunner));
+      openSetting = m.openSetting || "";
+      show($("setting"), Boolean(openSetting));
+      $("setting").textContent = openSetting.endsWith("enabled") ? "Open enabled setting" : "Open relays setting";
+      const hasStatus = Boolean(m.state);
+      show($("info"), hasStatus);
+      $("info-state").textContent = m.state;
+      $("info-error").textContent = m.error || "";
+      show(document.querySelector('[data-row="error"]'), Boolean(m.error));
+      const relays = $("info-relays");
+      relays.textContent = "";
+      (m.relays || []).forEach((relay) => {
+        const code = document.createElement("code");
+        code.textContent = relay;
+        relays.appendChild(code);
+        relays.appendChild(document.createElement("br"));
+      });
+      show(document.querySelector('[data-row="relays"]'), (m.relays || []).length > 0);
+      $("info-clients").textContent = String(m.connectedClients);
+      $("info-updated").textContent = m.updatedAtUtc || "";
+      show(document.querySelector('[data-row="updated"]'), Boolean(m.updatedAtUtc));
+    });
+    vscode.postMessage({ type: "ready" });
+  </script>
+</body>
+</html>`;
+    return html;
   }
 
   private async pickBoardFolder(title: string): Promise<vscode.Uri | null> {
@@ -4049,6 +4426,7 @@ class KanbanEditorProvider implements vscode.CustomEditorProvider {
               Number.isFinite(activeAgentCount) && activeAgentCount >= 0
                 ? Math.floor(activeAgentCount)
                 : undefined,
+            p2p: normalizeP2pStatus(payload.p2p ?? payload.P2p ?? payload.P2P),
           };
         } catch {
           return null;
@@ -6161,6 +6539,12 @@ class KanbanEditorProvider implements vscode.CustomEditorProvider {
           aria-pressed="${detailsPaneVisible ? "true" : "false"}"
           title="${detailsPaneVisible ? "Hide details panel" : "Show details panel"}"
         >${detailsPaneVisible ? "Hide details" : "Show details"}</button>
+        <button
+          class="details-pane-toggle"
+          id="mobile-pairing-button"
+          type="button"
+          title="Show the QR code that pairs the AI Kanban mobile app with this board"
+        >Mobile</button>
         <div class="search-meta" id="search-meta"></div>
       </div>
       <div class="runner-panel" id="runner-panel" hidden></div>
@@ -6188,6 +6572,7 @@ class KanbanEditorProvider implements vscode.CustomEditorProvider {
     const searchMetaEl = document.getElementById("search-meta");
     const searchClearEl = document.getElementById("search-clear");
     const detailsToggleEl = document.getElementById("details-pane-toggle");
+    const mobilePairingEl = document.getElementById("mobile-pairing-button");
     const runnerPanelEl = document.getElementById("runner-panel");
     const rootStyle = document.documentElement?.style || null;
     const savedViewport = vscode.getState() || {};
@@ -8007,6 +8392,11 @@ class KanbanEditorProvider implements vscode.CustomEditorProvider {
 
     if (detailsResizerEl) {
       detailsResizerEl.addEventListener("mousedown", beginDetailsResize);
+    }
+    if (mobilePairingEl) {
+      mobilePairingEl.addEventListener("click", () => {
+        vscode.postMessage({ type: "showPairingQr" });
+      });
     }
     if (detailsToggleEl) {
       detailsToggleEl.addEventListener("click", () => {

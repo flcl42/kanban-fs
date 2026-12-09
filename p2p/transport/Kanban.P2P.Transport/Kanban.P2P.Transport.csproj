@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <KanbanLibp2pVersion Condition="'$(KanbanLibp2pVersion)' == ''">1.2.1</KanbanLibp2pVersion>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="libsodium" Version="1.0.22" />
+    <PackageReference Include="Nethermind.Libp2p.Core" Version="$(KanbanLibp2pVersion)" />
+    <PackageReference Include="Nethermind.Libp2p.Protocols.Identify" Version="$(KanbanLibp2pVersion)" />
+    <PackageReference Include="Nethermind.Libp2p.Protocols.IpTcp" Version="$(KanbanLibp2pVersion)" />
+    <PackageReference Include="Nethermind.Libp2p.Protocols.Multistream" Version="$(KanbanLibp2pVersion)" />
+    <PackageReference Include="Nethermind.Libp2p.Protocols.Noise" Version="$(KanbanLibp2pVersion)" />
+    <PackageReference Include="Nethermind.Libp2p.Protocols.Ping" Version="$(KanbanLibp2pVersion)" />
+    <PackageReference Include="Nethermind.Libp2p.Protocols.Quic" Version="$(KanbanLibp2pVersion)" />
+    <PackageReference Include="Nethermind.Libp2p.Protocols.Yamux" Version="$(KanbanLibp2pVersion)" />
+  </ItemGroup>
+</Project>

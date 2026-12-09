@@ -133,7 +133,8 @@ export function isIgnoredFolder(
   boardConfig: BoardConfig,
   folderId: string
 ): boolean {
-  return boardConfig.ignoredFolders.has(normalizeFolderId(folderId));
+  // Dot folders (.git, .kanban-p2p runner state) are never board columns.
+  return folderId.startsWith(".") || boardConfig.ignoredFolders.has(normalizeFolderId(folderId));
 }
 
 export function cardTopKey(columnId: string, fileName: string): string {

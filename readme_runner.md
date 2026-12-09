@@ -135,16 +135,28 @@ Options:
 - `--deepseek-executable <cmd>`: Deep Code executable name or path. Default `deepcode`.
 - `--codex-mode Dangerous|FullAuto`: permission mode used for Codex and mapped to the closest Claude and opencode permission modes. Kimi and Deep Code prompt mode do not accept `--yolo` or `--auto`, so this option is not passed to them.
 - `--once` runs one reconciliation pass and waits for the agents it starts.
+- `--p2p-relay <multiaddr>`: relay for mobile access, including `/p2p/<relay peer id>`. Repeatable; overrides `kanban.p2p.relays`.
+- `--no-p2p`: disable mobile access.
 
-While running continuously, the runner exposes a localhost status endpoint on a deterministic port sequence derived from the board root. The VS Code Kanban view probes that endpoint and validates the normalized root path. Only one runner can own a board at a time. The runner starts backlog cards in the order saved by the board editor. Press Ctrl+C once to stop dispatching and wait for active agents, or twice to stop them and return their cards to backlog.
+While running continuously, the runner exposes a localhost status endpoint on a deterministic port sequence derived from the board root. The VS Code Kanban view probes that endpoint and validates the normalized root path. One runner dispatches agents per board in the order saved by the board editor.
+
+Agents run in the background without opening Windows terminals. Ctrl+C or closing the runner terminal stops dispatching new cards. Active agents can finish and update their cards in the background. Restarting the runner counts those agents toward the board's limit.
+
+## Mobile Access (P2P)
+
+The runner can serve the board to the AI Kanban mobile app through a libp2p circuit relay v2. `docs/p2p.md` describes the protocol.
+
+- Install the optional dependency in the runner's Python: `pip install libp2p` (tested with 0.8.3). Without it the runner works as before and reports P2P as `unavailable`.
+- Set the VS Code setting `kanban.p2p.relays` to the relay multiaddrs printed by `Kanban.P2P.Relay`, for example `/ip4/203.0.113.7/tcp/4001/p2p/12D3KooW...`, or pass `--p2p-relay`. `kanban.p2p.enabled: false` or `--no-p2p` turns it off.
+- The runner dials the relays over TCP, keeps a reservation, and accepts only the paired client. Continuous mode only; `--once` does not start P2P.
+- Keys and the pairing live in `.kanban-p2p/` at the board root (`runner.key`, `client.key`, `pairing.json`; the folder is added to a runner-managed `.gitignore`). `pairing.json` holds the `aikanban://pair?...` URI that the **AI Kanban: Show Mobile Pairing QR Code** command shows. The localhost status endpoint reports the P2P state but not the pairing URI.
+- Delete `client.key` to revoke the paired phone. The runner creates a new key within a few seconds, disconnects the old client, and writes a new pairing.
+- Phone moves and new cards update `.kanban` card order like the VS Code board. A reply to a `blocked` card moves it to `backlog` so its agent session resumes; a reply to a `done` card is requeued by the comments rule. Cards whose agent is running cannot be moved out of `doing`.
+- libp2p warnings go to `logs/p2p.log`.
 
 ## Logging
 
-Runtime logs are written to:
-
-```text
-logs/runner.log
-```
+The watcher writes to `logs/runner.log`. Each agent run writes its own log under `logs/agents/`. The watcher logs that path when it starts the agent.
 
 ## Notes
 
